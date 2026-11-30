@@ -8,18 +8,13 @@ Notes are ordinary `.md` and `.txt` files in a folder, so they stay readable in 
 
 You need Windows 10 or 11. Nothing else has to be installed first, and no administrator rights are needed.
 
-1. Press the Windows key, type `powershell` and press Enter.
-2. Paste this line and press Enter:
+1. Download **Notes-Setup.exe** from the [latest release](https://github.com/WinThiha/gpui-notes/releases/latest) and open it.
+2. Select **Add a Start menu shortcut (Ctrl+Alt+N)** if you want the shortcut and hotkey. Both are off by default on a fresh install.
+3. Choose **Install**, then **Finish** to launch Notes. You can also open `%LOCALAPPDATA%\Programs\Notes\notes.exe` directly.
 
-   ```
-   irm https://raw.githubusercontent.com/WinThiha/gpui-notes/main/install.ps1 | iex
-   ```
+To update, close Notes and run the newer setup wizard. To uninstall, open Windows **Settings → Apps**, find **Notes**, and choose **Uninstall**. Your note files are kept.
 
-3. Open Notes: press **Ctrl+Alt+N** anywhere, or press the Windows key and type `Notes`.
-
-The installer downloads `notes.exe` from the [latest release](https://github.com/WinThiha/gpui-notes/releases/latest) into `%LOCALAPPDATA%\Programs\Notes` and adds a Start menu shortcut. To update, close Notes and rerun the install command. An existing taskbar pin to the installed app will open the updated version.
-
-Prefer to do it by hand? Download `notes.exe` from the [latest release](https://github.com/WinThiha/gpui-notes/releases/latest) and double-click it; it is a single file and needs no installation. Windows may show a "Windows protected your PC" notice because the file is not signed: choose **More info**, then **Run anyway**.
+For the portable version, download **notes.exe** from the same release and open it directly.
 
 ### First steps
 
@@ -28,11 +23,11 @@ Prefer to do it by hand? Download `notes.exe` from the [latest release](https://
 - **Ctrl+P** finds a note by its title or by any text inside it.
 - **Ctrl+O** brings in `.md` and `.txt` files you already have. You can also drag them from Explorer into the window.
 - Right-click a note or a folder to move, copy, rename or delete it.
-- Pressing Ctrl+Alt+N while Notes is open brings its window to the front.
+- With the Start menu shortcut enabled, pressing Ctrl+Alt+N while Notes is open brings its window to the front.
 
 ### Options and removal
 
-Save [install.ps1](install.ps1) to use its options:
+For a PowerShell installation, save and run [install.ps1](install.ps1). The script supports these options.
 
 | Command | What it does |
 |---|---|
@@ -106,7 +101,7 @@ scoop install rustup-gnu mingw
 
 GPUI compiles its shaders into the executable with `fxc.exe` from the Windows SDK, so the app does not have to compile them at every start. `build.ps1` first builds `tools/fxc.rs`, a small stand-in that uses the compiler DLL shipped with Windows, so the SDK is not needed. With the SDK installed, a plain `cargo build --release` works too.
 
-Pushing a tag such as `v0.2.0` makes GitHub build `notes.exe` and publish it as a release (`.github/workflows/release.yml`).
+Pushing a tag such as `v0.2.0` makes GitHub publish both `Notes-Setup.exe` and the standalone `notes.exe` (`.github/workflows/release.yml`).
 
 ## Layout
 

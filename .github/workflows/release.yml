@@ -1,5 +1,4 @@
-# Pushing a tag like v0.2.0 builds notes.exe and publishes it as a release,
-# which is what install.ps1 downloads.
+# A version tag publishes the setup wizard and the standalone executable.
 name: Release
 
 on:
@@ -22,12 +21,25 @@ jobs:
           # Link the C runtime in, so the exe runs on a PC without the
           # Visual C++ redistributable.
           RUSTFLAGS: -C target-feature=+crt-static
+      - name: Package the Windows installer
+        shell: pwsh
+        run: |
+          $download = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $download
+          if ((Get-FileHash $download).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') {
+            throw 'Inno Setup download failed checksum verification.'
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'inno'
+          $install = Start-Process $download -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /PORTABLE=1 /CURRENTUSER `"/DIR=$dir`"" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Inno Setup installation failed ($($install.ExitCode))." }
+          $compiler = Join-Path $dir 'ISCC.exe'
+          & $compiler "/DAppVersion=$($env:GITHUB_REF_NAME.Substring(1))" packaging/notes.iss
       - run: |
           $tagType = git cat-file -t "refs/tags/$env:GITHUB_REF_NAME"
           if ($tagType -eq 'tag') {
-            gh release create $env:GITHUB_REF_NAME target/release/notes.exe --notes-from-tag
+            gh release create $env:GITHUB_REF_NAME target/release/Notes-Setup.exe target/release/notes.exe --notes-from-tag
           } else {
-            gh release create $env:GITHUB_REF_NAME target/release/notes.exe --generate-notes
+            gh release create $env:GITHUB_REF_NAME target/release/Notes-Setup.exe target/release/notes.exe --generate-notes
           }
         env:
           GH_TOKEN: ${{ github.token }}
