@@ -20,6 +20,12 @@ jobs:
           # Link the C runtime in, so the exe runs on a PC without the
           # Visual C++ redistributable.
           RUSTFLAGS: -C target-feature=+crt-static
-      - run: gh release create $env:GITHUB_REF_NAME target/release/notes.exe --generate-notes
+      - run: |
+          $tagType = git cat-file -t "refs/tags/$env:GITHUB_REF_NAME"
+          if ($tagType -eq 'tag') {
+            gh release create $env:GITHUB_REF_NAME target/release/notes.exe --notes-from-tag
+          } else {
+            gh release create $env:GITHUB_REF_NAME target/release/notes.exe --generate-notes
+          }
         env:
           GH_TOKEN: ${{ github.token }}

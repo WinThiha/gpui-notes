@@ -17,7 +17,7 @@ You need Windows 10 or 11. Nothing else has to be installed first, and no admini
 
 3. Open Notes: press **Ctrl+Alt+N** anywhere, or press the Windows key and type `Notes`.
 
-The installer downloads `notes.exe` from the [latest release](https://github.com/WinThiha/gpui-notes/releases/latest) into `%LOCALAPPDATA%\Programs\Notes` and adds a Start menu shortcut. Run the same line again to update.
+The installer downloads `notes.exe` from the [latest release](https://github.com/WinThiha/gpui-notes/releases/latest) into `%LOCALAPPDATA%\Programs\Notes` and adds a Start menu shortcut. To update, close Notes and rerun the install command. An existing taskbar pin to the installed app will open the updated version.
 
 Prefer to do it by hand? Download `notes.exe` from the [latest release](https://github.com/WinThiha/gpui-notes/releases/latest) and double-click it; it is a single file and needs no installation. Windows may show a "Windows protected your PC" notice because the file is not signed: choose **More info**, then **Run anyway**.
 
@@ -49,13 +49,20 @@ To keep notes in a different folder, start the app with it: `notes.exe D:\MyNote
 - **Organise notes**: right-click a note to move it, copy it to another folder, duplicate it or delete it, or drag it onto a folder.
 - **Import**: Ctrl+O, or dropping files from Explorer onto the window or a folder, copies existing `.md` / `.txt` files into the selected folder. The originals are left alone.
 - **Markdown preview**: Ctrl+Shift+V shows a rendered `.md` note. Click a checkbox to complete or reopen its task.
-- **Tasks**: Choose **Make tasks** in the editor to turn the current line or selected lines into checklist items. On a blank line, type the task text after the inserted marker. Open **Tasks** below **All notes** to review **Open** and **Completed** checklists from `.md` and `.txt` notes. Click a task row to jump to its source line. Use **Done** on the right to complete a task or **Add back** to return it to Open. Use ↑ and ↓ to move between tasks, Space to toggle, and Enter to open the source. **Back to Tasks** returns to the same list position.
+- **Tasks**: Collect checklist items across notes and jump to their source. See [Using Tasks](#using-tasks).
 - **Tags**: write `#tag` anywhere in a note and it appears in the sidebar with a count.
 - **VS Code-style editor**: line numbers, find and replace, multiple cursors, line move/copy/delete.
 - **Autosave** about half a second after you stop typing. Windows line endings are kept.
 - **Hideable panels** and a Zen mode that shows only the text.
 - **Safe delete**: deleted notes and folders move to a hidden `.trash` folder inside the notes folder.
 - **One window**: starting the app while it is already open on the same folder brings that window to the front.
+
+## Using Tasks
+
+1. In a Markdown or text note, select several lines and choose **Make tasks**. Each nonblank line becomes a checklist item. Existing checkboxes keep their state. With no selection, the command uses the current line. On a blank line, type the task after the new marker.
+2. Select **Tasks** below **All notes**. Its sidebar count shows how many tasks are open. The **Open** and **Completed** filters each show their own count.
+3. Choose **Done** to complete a task or **Add back** to reopen it. The button stays in place briefly while the row fades, so you can click again to reverse the change.
+4. Click the task text to open its source line. Choose **Back to Tasks** to return to the list. From the keyboard, use the arrow keys to select a task, **Space** to toggle it, and **Enter** to open its source.
 
 ## Shortcuts
 
