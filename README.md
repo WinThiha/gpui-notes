@@ -48,7 +48,8 @@ To keep notes in a different folder, start the app with it: `notes.exe D:\MyNote
 - **Folders**: subfolders of the notes folder show up as a tree in the sidebar. Right-click a folder to rename it, delete it, add a note or subfolder, or import files into it. Drag a folder onto another to move it.
 - **Organise notes**: right-click a note to move it, copy it to another folder, duplicate it or delete it, or drag it onto a folder.
 - **Import**: Ctrl+O, or dropping files from Explorer onto the window or a folder, copies existing `.md` / `.txt` files into the selected folder. The originals are left alone.
-- **Markdown preview**: Ctrl+Shift+V shows a `.md` note rendered, with headings, lists, checkboxes, tables and code.
+- **Markdown preview**: Ctrl+Shift+V shows a rendered `.md` note. Click a checkbox to complete or reopen its task.
+- **Tasks**: Choose **Make task** in the editor to turn the current line into a checklist item. On a blank line, type the task text after the inserted marker. Open **Tasks** below **All notes** to review **Open** and **Completed** checklists from `.md` and `.txt` notes. Click a checkbox to change its status, or click the task text to edit its source line. Use ↑ and ↓ to move between tasks, Space to toggle, and Enter to open the source. **Back to Tasks** returns to the same list position.
 - **Tags**: write `#tag` anywhere in a note and it appears in the sidebar with a count.
 - **VS Code-style editor**: line numbers, find and replace, multiple cursors, line move/copy/delete.
 - **Autosave** about half a second after you stop typing. Windows line endings are kept.

@@ -3,9 +3,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
+
+use crate::tasks::{self, NoteTask};
 
 pub struct Note {
     pub path: PathBuf,
@@ -16,15 +20,15 @@ pub struct Note {
     lower: String,
     pub tags: Vec<String>,
     pub modified: SystemTime,
+    pub tasks: Vec<NoteTask>,
+    pub revision: Arc<[u8]>,
     /// The file uses Windows line endings; they are kept when saving.
     crlf: bool,
 }
 
 impl Note {
     fn load(root: &Path, path: PathBuf) -> Option<Note> {
-        let raw = String::from_utf8_lossy(&fs::read(&path).ok()?).into_owned();
-        let crlf = raw.contains("\r\n");
-        let content = raw.replace("\r\n", "\n");
+        let raw = fs::read(&path).ok()?;
         let modified = fs::metadata(&path)
             .and_then(|m| m.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -42,16 +46,23 @@ impl Note {
             lower: String::new(),
             tags: Vec::new(),
             modified,
-            crlf,
+            tasks: Vec::new(),
+            revision: Arc::from([]),
+            crlf: false,
         };
-        note.set_content(content);
+        note.set_content(raw);
         Some(note)
     }
 
-    fn set_content(&mut self, content: String) {
+    fn set_content(&mut self, raw: Vec<u8>) {
+        let text = String::from_utf8_lossy(&raw);
+        self.crlf = text.contains("\r\n");
+        let content = text.replace("\r\n", "\n");
         self.lower = content.to_lowercase();
         self.tags = extract_tags(&content);
+        self.tasks = tasks::index(&content);
         self.content = content;
+        self.revision = raw.into();
     }
 }
 
@@ -223,18 +234,90 @@ impl Store {
     /// Write new content for a note to disk and update the index.
     pub fn save(&mut self, path: &Path, content: &str) -> io::Result<()> {
         let i = self.index_of(path);
-        if i.is_some_and(|i| self.notes[i].crlf) {
-            fs::write(path, content.replace('\n', "\r\n"))?;
+        let raw = if i.is_some_and(|i| self.notes[i].crlf) {
+            content.replace('\n', "\r\n").into_bytes()
         } else {
-            fs::write(path, content)?;
-        }
+            content.as_bytes().to_vec()
+        };
+        fs::write(path, &raw)?;
         if let Some(i) = i {
-            let note = &mut self.notes[i];
-            note.set_content(content.to_string());
-            note.modified = SystemTime::now();
-            self.sort();
+            self.update_content(i, raw);
         }
         Ok(())
+    }
+
+    /// Validate the displayed task against disk before using its source range.
+    pub fn resolve_task(
+        &mut self,
+        path: &Path,
+        revision: &[u8],
+        marker: Range<usize>,
+    ) -> io::Result<(usize, usize)> {
+        let i = self.index_of(path).ok_or_else(stale_task)?;
+        self.check_revision(i, revision)?;
+        let task = self.notes[i]
+            .tasks
+            .iter()
+            .position(|task| task.marker == marker)
+            .ok_or_else(stale_task)?;
+        Ok((i, task))
+    }
+
+    pub fn toggle_task(
+        &mut self,
+        path: &Path,
+        revision: &[u8],
+        marker: Range<usize>,
+        checked: bool,
+    ) -> io::Result<()> {
+        let (i, task) = self.resolve_task(path, revision, marker.clone())?;
+        if self.notes[i].tasks[task].checked == checked {
+            return Ok(());
+        }
+        let open = original_offset(revision, marker.start).ok_or_else(stale_task)?;
+        let close = original_offset(revision, marker.end - 1).ok_or_else(stale_task)?;
+        if revision[open] != b'[' || revision[close] != b']' {
+            return Err(stale_task());
+        }
+        let mut raw = revision.to_vec();
+        // A line break inside an open marker is also valid Markdown.
+        raw.splice(open + 1..close, [if checked { b'x' } else { b' ' }]);
+        let destination = fs::canonicalize(path)?;
+        let pending = stage_write(&destination, &raw)?;
+        self.check_revision(i, revision)?;
+        if fs::canonicalize(path)? != destination {
+            return Err(stale_task());
+        }
+        replace_staged_file(pending, &destination)?;
+        self.update_content(i, raw);
+        Ok(())
+    }
+
+    fn check_revision(&mut self, index: usize, revision: &[u8]) -> io::Result<()> {
+        let path = &self.notes[index].path;
+        match fs::read(path) {
+            Ok(raw) => {
+                let matches = raw == revision && self.notes[index].revision.as_ref() == revision;
+                if raw != self.notes[index].revision.as_ref() {
+                    self.update_content(index, raw);
+                }
+                if matches { Ok(()) } else { Err(stale_task()) }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.notes.remove(index);
+                Err(stale_task())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn update_content(&mut self, i: usize, raw: Vec<u8>) {
+        let note = &mut self.notes[i];
+        note.set_content(raw);
+        note.modified = fs::metadata(&note.path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or_else(|_| SystemTime::now());
+        self.sort();
     }
 
     /// Rename a note's file, keeping its folder and extension. Returns the new path.
@@ -406,6 +489,85 @@ impl Store {
             self.sort();
         }
     }
+}
+
+fn stale_task() -> io::Error {
+    io::Error::other("The note changed. Review the refreshed tasks and try again.")
+}
+
+// Translate an editor offset through CRLF normalization and lossy UTF-8 decoding.
+fn original_offset(raw: &[u8], mut offset: usize) -> Option<usize> {
+    let mut start = 0;
+    for chunk in raw.utf8_chunks() {
+        for line in chunk.valid().split_inclusive('\n') {
+            let len = line.len() - usize::from(line.ends_with("\r\n"));
+            if offset < len {
+                return Some(start + offset);
+            }
+            offset -= len;
+            start += line.len();
+        }
+        if !chunk.invalid().is_empty() {
+            offset = offset.checked_sub('�'.len_utf8())?;
+            start += chunk.invalid().len();
+        }
+    }
+    None
+}
+
+fn stage_write(path: &Path, bytes: &[u8]) -> io::Result<tempfile::TempPath> {
+    let permissions = fs::metadata(path)?.permissions();
+    if permissions.readonly() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "The note is read-only.",
+        ));
+    }
+    let (file, pending) = tempfile::Builder::new()
+        .prefix(".notes-")
+        .tempfile_in(path.parent().expect("a note has a parent folder"))?
+        .into_parts();
+    #[cfg(windows)]
+    let file = {
+        drop(file);
+        // On Windows, fs::copy also copies named NTFS streams.
+        fs::copy(path, &pending)?;
+        fs::OpenOptions::new().write(true).truncate(true).open(&pending)?
+    };
+    let mut file = file;
+    file.write_all(bytes)?;
+    file.set_permissions(permissions)?;
+    file.sync_all()?;
+    Ok(pending)
+}
+
+#[cfg(not(windows))]
+fn replace_staged_file(pending: tempfile::TempPath, destination: &Path) -> io::Result<()> {
+    pending.persist(destination).map_err(Into::into)
+}
+
+#[cfg(windows)]
+fn replace_staged_file(mut pending: tempfile::TempPath, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+
+    let wide_path = |path: &Path| -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let source = wide_path(&pending);
+    let destination = wide_path(destination);
+    // TempPath::persist resets Windows attributes before making the same move.
+    // SAFETY: Both paths are NUL-terminated and live through the call.
+    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    pending.disable_cleanup(true);
+    Ok(())
 }
 
 fn stem_and_ext(path: &Path) -> (String, String) {

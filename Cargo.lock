@@ -3837,6 +3837,8 @@ version = "0.2.1"
 dependencies = [
  "embed-resource",
  "gpui-kit",
+ "markdown",
+ "tempfile",
 ]
 
 [[package]]

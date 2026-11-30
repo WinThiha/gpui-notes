@@ -3,25 +3,29 @@
 mod edit;
 mod single;
 mod store;
+mod tasks;
 
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{
     Editor, EditorState, Input, InputEvent, InputState, Position, Redo, RopeExt,
 };
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{ActiveTheme, Icon, Selectable, Sizable, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use edit::Edit;
-use store::{SearchHit, Store};
+use store::{Note, SearchHit, Store};
+use tasks::NoteTask;
 
 actions!(
     notes,
@@ -118,6 +122,78 @@ struct DraggedFolder {
 /// The small label that follows the cursor while dragging.
 struct DragPreview(SharedString);
 
+#[derive(Clone)]
+struct TaskTarget {
+    path: PathBuf,
+    revision: Arc<[u8]>,
+    marker: Range<usize>,
+}
+
+impl TaskTarget {
+    fn new(note: &Note, marker: Range<usize>) -> Self {
+        Self {
+            path: note.path.clone(),
+            revision: note.revision.clone(),
+            marker,
+        }
+    }
+}
+
+struct TaskSelection {
+    source: String,
+    line: Range<usize>,
+    unique_line: bool,
+}
+
+impl TaskSelection {
+    fn find(&self, note: &Note) -> Option<usize> {
+        let line = &self.source[self.line.clone()];
+        let matches_line = |task: &NoteTask| note.content[task.line.clone()] == *line;
+        let marker_at = |start| {
+            note.tasks
+                .iter()
+                .find(|task| task.line.start == start && matches_line(task))
+                .map(|task| task.marker.start)
+        };
+        let prefix = &self.source[..self.line.end];
+        let suffix = &self.source[self.line.start..];
+        let from_prefix = note.content.strip_prefix(prefix).and_then(|_| marker_at(self.line.start));
+        let from_suffix = note.content
+            .strip_suffix(suffix)
+            .and_then(|before| marker_at(before.len()));
+        match (from_prefix, from_suffix) {
+            (Some(prefix), Some(suffix)) if prefix != suffix => return None,
+            (Some(marker), _) | (_, Some(marker)) => return Some(marker),
+            (None, None) => {}
+        }
+
+        // An edit confined to this line can change its label or checkbox.
+        if let Some(replacement) = note.content
+            .strip_prefix(&self.source[..self.line.start])
+            .and_then(|rest| rest.strip_suffix(&self.source[self.line.end..]))
+        {
+            let line = self.line.start..self.line.start + replacement.len();
+            if let Some(task) = note.tasks.iter().find(|task| task.line == line) {
+                return Some(task.marker.start);
+            }
+        }
+
+        if self.unique_line {
+            let mut matches = note.tasks.iter().filter(|task| matches_line(task));
+            let first = matches.next()?;
+            if matches.next().is_none() {
+                return Some(first.marker.start);
+            }
+        }
+        None
+    }
+}
+
+struct Preview {
+    state: Entity<TextViewState>,
+    source: String,
+}
+
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -150,7 +226,14 @@ struct NotesApp {
     /// Only the text: hides both panels and the note header.
     zen: bool,
     /// Show the rendered Markdown instead of the editor.
-    preview: bool,
+    preview: Option<Preview>,
+    tasks_visible: bool,
+    return_to_tasks: Option<TaskSelection>,
+    tasks_completed: bool,
+    task_selection: Option<usize>,
+    tasks_focus: FocusHandle,
+    task_filter_focus: FocusHandle,
+    tasks_scroll: ScrollHandle,
 
     search: Entity<InputState>,
     title: Entity<InputState>,
@@ -201,7 +284,14 @@ impl NotesApp {
             show_sidebar: true,
             show_list: true,
             zen: false,
-            preview: false,
+            preview: None,
+            tasks_visible: false,
+            return_to_tasks: None,
+            tasks_completed: false,
+            task_selection: None,
+            tasks_focus: cx.focus_handle(),
+            task_filter_focus: cx.focus_handle(),
+            tasks_scroll: ScrollHandle::new(),
             search,
             title,
             editor,
@@ -240,6 +330,8 @@ impl NotesApp {
     }
 
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.tasks_visible = false;
+        self.return_to_tasks = None;
         self.filter = filter;
         self.refresh(cx);
     }
@@ -256,15 +348,20 @@ impl NotesApp {
     // ---- current note ----
 
     fn open_note(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.current.as_ref() == Some(&path) {
+        if !self.flush_save(cx) {
             return;
         }
-        self.flush_save(cx);
+        self.tasks_visible = false;
+        self.return_to_tasks = None;
+        if self.current.as_ref() == Some(&path) {
+            cx.notify();
+            return;
+        }
         let Some(i) = self.store.index_of(&path) else { return };
         let note = &self.store.notes[i];
         let (title, content) = (note.title.clone(), note.content.clone());
         self.current = Some(path);
-        self.preview = false;
+        self.preview = None;
         self.title.update(cx, |s, cx| s.set_value(title, window, cx));
         self.editor.update(cx, |s, cx| s.set_value(content, window, cx));
         self.dirty = false;
@@ -281,12 +378,15 @@ impl NotesApp {
         cx: &mut Context<Self>,
     ) {
         self.open_note(path.clone(), window, cx);
+        if self.current.as_ref() != Some(&path) {
+            return;
+        }
         let found = self
             .store
             .index_of(&path)
             .and_then(|i| self.store.match_range(i, &query));
         if let Some(range) = found {
-            self.preview = false;
+            self.preview = None;
             self.focus_editor(window, cx);
             // The editor can only scroll to text it has already laid out.
             Self::after_layout(window, cx, move |this, window, cx| {
@@ -316,8 +416,11 @@ impl NotesApp {
     }
 
     fn close_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_save(cx);
+        if !self.flush_save(cx) {
+            return;
+        }
         self.current = None;
+        self.preview = None;
         self.dirty = false;
         self.editor.update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
@@ -334,22 +437,30 @@ impl NotesApp {
     }
 
     /// Write the editor's text to disk if the user changed it.
-    fn flush_save(&mut self, cx: &mut Context<Self>) {
+    fn flush_save(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.dirty {
-            return;
+            return true;
+        }
+        let Some(path) = self.current.clone() else {
+            self.dirty = false;
+            return true;
+        };
+        let text = self.editor.read(cx).value().to_string();
+        if !self
+            .store
+            .index_of(&path)
+            .is_some_and(|i| self.store.notes[i].content == text)
+        {
+            if let Err(e) = self.store.save(&path, &text) {
+                self.fail("Could not save", e, cx);
+                return false;
+            }
+            self.refresh(cx);
         }
         self.dirty = false;
-        let Some(path) = self.current.clone() else { return };
-        let Some(i) = self.store.index_of(&path) else { return };
-        let text = self.editor.read(cx).value().to_string();
-        if self.store.notes[i].content == text {
-            return;
-        }
-        match self.store.save(&path, &text) {
-            Ok(()) => self.status = SharedString::default(),
-            Err(e) => self.fail("Could not save", e, cx),
-        }
-        self.refresh(cx);
+        self.status = SharedString::default();
+        cx.notify();
+        true
     }
 
     fn commit_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -374,7 +485,9 @@ impl NotesApp {
     }
 
     fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_save(cx);
+        if !self.flush_save(cx) {
+            return;
+        }
         let folder = match &self.filter {
             Filter::Folder(f) => f.clone(),
             _ => String::new(),
@@ -399,12 +512,10 @@ impl NotesApp {
 
     fn delete_note(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let is_current = self.current.as_ref() == Some(&path);
-        if is_current {
-            self.dirty = false;
-        }
         match self.store.delete(&path) {
             Ok(()) => {
                 if is_current {
+                    self.dirty = false;
                     self.close_note(window, cx);
                 }
                 self.status = "Moved to the .trash folder".into();
@@ -433,7 +544,9 @@ impl NotesApp {
         cx: &mut Context<Self>,
     ) {
         // Pending edits must reach the file before it moves.
-        self.flush_save(cx);
+        if !self.flush_save(cx) {
+            return;
+        }
         match self.store.move_note(&path, &folder) {
             Ok(new_path) if new_path != path => {
                 if self.current.as_ref() == Some(&path) {
@@ -453,7 +566,9 @@ impl NotesApp {
     }
 
     fn copy_note_to(&mut self, path: PathBuf, folder: String, cx: &mut Context<Self>) {
-        self.flush_save(cx);
+        if !self.flush_save(cx) {
+            return;
+        }
         match self.store.copy_note(&path, &folder) {
             Ok(copy) => {
                 let name = copy.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -511,7 +626,9 @@ impl NotesApp {
     }
 
     fn rename_folder_to(&mut self, folder: String, name: String, cx: &mut Context<Self>) {
-        self.flush_save(cx);
+        if !self.flush_save(cx) {
+            return;
+        }
         match self.store.rename_folder(&folder, &name) {
             Ok(new) => self.folder_moved(&folder, &new),
             Err(e) => self.fail("Could not rename folder", e, cx),
@@ -520,7 +637,9 @@ impl NotesApp {
     }
 
     fn move_folder_to(&mut self, folder: String, into: String, cx: &mut Context<Self>) {
-        self.flush_save(cx);
+        if !self.flush_save(cx) {
+            return;
+        }
         match self.store.move_folder(&folder, &into) {
             Ok(new) if new != folder => {
                 self.folder_moved(&folder, &new);
@@ -533,7 +652,9 @@ impl NotesApp {
     }
 
     fn delete_folder_now(&mut self, folder: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_save(cx);
+        if !self.flush_save(cx) {
+            return;
+        }
         let inside = self.store.root.join(&folder);
         let holds_current = self.current.as_ref().is_some_and(|p| p.starts_with(&inside));
         match self.store.delete_folder(&folder) {
@@ -603,13 +724,18 @@ impl NotesApp {
     }
 
     fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.current.as_deref().is_some_and(is_markdown) {
+        if self.tasks_visible || !self.current.as_deref().is_some_and(is_markdown) {
             return;
         }
-        self.flush_save(cx);
-        self.preview = !self.preview;
-        if !self.preview {
+        if !self.flush_save(cx) {
+            return;
+        }
+        if self.preview.take().is_some() {
             self.focus_editor(window, cx);
+        } else if let Some(i) = self.current.as_deref().and_then(|path| self.store.index_of(path)) {
+            let source = self.store.notes[i].content.clone();
+            let state = cx.new(|cx| TextViewState::markdown(&source, cx));
+            self.preview = Some(Preview { state, source });
         }
         cx.notify();
     }
@@ -716,7 +842,9 @@ impl NotesApp {
             return;
         }
         self.overlay = Overlay::None;
-        if self.current.is_some() {
+        if self.tasks_visible {
+            self.focus_tasks(window, cx);
+        } else if self.current.is_some() {
             self.focus_editor(window, cx);
         } else {
             self.search.update(cx, |s, cx| s.focus(window, cx));
@@ -858,8 +986,7 @@ impl NotesApp {
 
     /// Save when the window loses focus; pick up outside edits when it regains it.
     fn on_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_save(cx);
-        if !window.is_window_active() {
+        if !self.flush_save(cx) || !window.is_window_active() {
             return;
         }
         self.store.reload();
@@ -877,6 +1004,223 @@ impl NotesApp {
         }
         if self.overlay != Overlay::None {
             self.update_overlay_items(cx);
+        }
+        self.refresh(cx);
+    }
+
+    // ---- tasks workspace ----
+
+    fn task_rows(&self) -> Vec<(&Note, &NoteTask)> {
+        let mut notes: Vec<_> = self.store.notes.iter().collect();
+        notes.sort_by(|a, b| (&a.title, &a.folder, &a.path).cmp(&(&b.title, &b.folder, &b.path)));
+        notes
+            .into_iter()
+            .flat_map(|note| {
+                note.tasks
+                    .iter()
+                    .filter(|task| task.checked == self.tasks_completed)
+                    .map(move |task| (note, task))
+            })
+            .collect()
+    }
+
+    fn show_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.flush_save(cx) {
+            return;
+        }
+        let previous_selection = self.task_selection;
+        if let Some(selection) = self.return_to_tasks.take() {
+            // The title's blur handler can run after this button's click handler.
+            self.commit_title(window, cx);
+            let selected = self.current.as_deref()
+                .and_then(|path| self.store.index_of(path))
+                .map(|i| &self.store.notes[i])
+                .and_then(|note| selection.find(note).map(|marker| (&note.path, marker)))
+                .and_then(|(path, marker)| {
+                    self.task_rows().iter().position(|(note, task)| {
+                        &note.path == path && task.marker.start == marker
+                    })
+                });
+            self.task_selection = selected;
+        } else if !self.tasks_visible {
+            self.tasks_completed = false;
+            self.task_selection = None;
+            self.tasks_scroll = ScrollHandle::new();
+        }
+        self.tasks_visible = true;
+        self.focus_tasks(window, cx);
+        if self.task_selection != previous_selection {
+            self.reveal_task_selection();
+        }
+        cx.notify();
+    }
+
+    fn focus_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.task_rows().len();
+        self.task_selection = self
+            .task_selection
+            .and_then(|i| count.checked_sub(1).map(|last| i.min(last)));
+        if self.task_selection.is_some() {
+            self.tasks_focus.focus(window, cx);
+        } else {
+            self.task_filter_focus.focus(window, cx);
+        }
+    }
+
+    fn set_task_filter(&mut self, completed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks_completed != completed {
+            self.tasks_completed = completed;
+            self.task_selection = None;
+            self.tasks_scroll = ScrollHandle::new();
+        }
+        self.focus_tasks(window, cx);
+        cx.notify();
+    }
+
+    fn reveal_task_selection(&self) {
+        let Some(index) = self.task_selection else {
+            return;
+        };
+        let rows = self.task_rows();
+        let groups = 1 + rows[..=index]
+            .windows(2)
+            .filter(|pair| pair[0].0.path != pair[1].0.path)
+            .count();
+        self.tasks_scroll.scroll_to_item(index + groups);
+    }
+
+    fn on_task_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.task_rows();
+        match event.keystroke.key.as_str() {
+            "up" | "down" if !rows.is_empty() => {
+                let last = rows.len() - 1;
+                self.task_selection = Some(if event.keystroke.key == "up" {
+                    self.task_selection
+                        .map_or(last, |i| i.saturating_sub(1).min(last))
+                } else {
+                    self.task_selection.map_or(0, |i| (i + 1).min(last))
+                });
+                self.focus_tasks(window, cx);
+                self.reveal_task_selection();
+                cx.notify();
+            }
+            "space" | "enter" if self.tasks_focus.is_focused(window) => {
+                let Some(i) = self.task_selection else { return };
+                let Some((note, task)) = rows.get(i) else {
+                    return;
+                };
+                let target = TaskTarget::new(note, task.marker.clone());
+                let checked = !task.checked;
+                if event.keystroke.key == "space" {
+                    self.toggle_task_row(i, target, checked, window, cx);
+                } else {
+                    self.open_task(i, target, window, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn open_task(
+        &mut self,
+        row: usize,
+        target: TaskTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (i, j) = match self
+            .store
+            .resolve_task(&target.path, &target.revision, target.marker)
+        {
+            Ok(index) => index,
+            Err(err) => {
+                self.update_task_note(&target.path, window, cx);
+                self.task_selection = Some(row);
+                self.focus_tasks(window, cx);
+                self.reveal_task_selection();
+                self.fail("Could not open task", err, cx);
+                return;
+            }
+        };
+        let note = &self.store.notes[i];
+        let range = note.tasks[j].line.clone();
+        let selection = TaskSelection {
+            source: note.content.clone(),
+            line: range.clone(),
+            unique_line: !note.tasks.iter().any(|task| {
+                task.line != range && note.content[task.line.clone()] == note.content[range.clone()]
+            }),
+        };
+        self.open_note(target.path.clone(), window, cx);
+        self.preview = None;
+        self.return_to_tasks = Some(selection);
+        self.task_selection = Some(row);
+        self.status = SharedString::default();
+        self.focus_editor(window, cx);
+        Self::after_layout(window, cx, move |this, window, cx| {
+            if this.current.as_ref() == Some(&target.path)
+                && this.return_to_tasks.is_some()
+                && this.preview.is_none()
+                && !this.dirty
+                && this
+                    .store
+                    .index_of(&target.path)
+                    .is_some_and(|i| this.store.notes[i].revision == target.revision)
+            {
+                this.jump_to(range, window, cx);
+            }
+        });
+    }
+
+    fn toggle_task_row(
+        &mut self,
+        row: usize,
+        target: TaskTarget,
+        checked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_task(target, checked, window, cx);
+        self.task_selection = Some(row);
+        self.focus_tasks(window, cx);
+        self.reveal_task_selection();
+    }
+
+    fn toggle_task(
+        &mut self,
+        target: TaskTarget,
+        checked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = self
+            .store
+            .toggle_task(&target.path, &target.revision, target.marker, checked);
+        self.update_task_note(&target.path, window, cx);
+        match result {
+            Ok(()) => self.status = SharedString::default(),
+            Err(err) => self.fail("Could not update task", err, cx),
+        }
+    }
+
+    fn update_task_note(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current.as_deref() == Some(path) && !self.dirty {
+            if let Some(i) = self.store.index_of(path) {
+                let content = &self.store.notes[i].content;
+                if content.as_str() != self.editor.read(cx).value().as_str() {
+                    self.editor
+                        .update(cx, |s, cx| s.set_value(content.clone(), window, cx));
+                    self.dirty = false;
+                }
+            } else {
+                self.close_note(window, cx);
+            }
         }
         self.refresh(cx);
     }
@@ -934,7 +1278,7 @@ impl NotesApp {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = cx.theme();
-        let selected = self.filter == filter;
+        let selected = !self.tasks_visible && self.filter == filter;
         let (hover, active, muted) = (theme.list_hover, theme.list_active, theme.muted_foreground);
         h_flex()
             .id(id)
@@ -994,6 +1338,19 @@ impl NotesApp {
             cx,
         );
         rows = rows.child(Self::drop_target(all, String::new(), cx));
+        rows = rows.child(
+            h_flex()
+                .id("tasks")
+                .h(px(28.))
+                .px_3()
+                .gap_2()
+                .cursor_pointer()
+                .when(self.tasks_visible, |el| el.bg(cx.theme().list_active))
+                .hover(|el| el.bg(cx.theme().list_hover))
+                .child(Icon::new(IconName::Check).small().text_color(muted))
+                .child("Tasks")
+                .on_click(cx.listener(|this, _, window, cx| this.show_tasks(window, cx))),
+        );
         rows = rows.child(header("FOLDERS"));
         for (i, folder) in self.folders.iter().enumerate() {
             let depth = folder.matches('/').count();
@@ -1074,15 +1431,173 @@ impl NotesApp {
                     ),
             )
             .child(rows)
-            .when(!self.status.is_empty(), |el| {
+    }
+
+    fn render_status(&self, cx: &App) -> Option<Div> {
+        (!self.status.is_empty()).then(|| {
+            div()
+                .px_3()
+                .py_1()
+                .text_sm()
+                .text_color(cx.theme().foreground)
+                .child(self.status.clone())
+        })
+    }
+
+    fn render_tasks(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (muted, active, hover) = (theme.muted_foreground, theme.list_active, theme.list_hover);
+        let rows = self.task_rows();
+        let mut list = v_flex()
+            .id("task-rows")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.tasks_scroll);
+        let mut group = None;
+        for (index, (note, task)) in rows.iter().enumerate() {
+            if group != Some(&note.path) {
+                group = Some(&note.path);
+                list = list.child(
+                    h_flex()
+                        .gap_2()
+                        .px_4()
+                        .pt_3()
+                        .pb_1()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(note.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(folder_label(&note.folder).to_owned()),
+                        ),
+                );
+            }
+            let target = TaskTarget::new(note, task.marker.clone());
+            let open_target = target.clone();
+            list = list.child(
+                h_flex()
+                    .id(("task-row", index))
+                    .gap_2()
+                    .px_4()
+                    .min_h(px(32.))
+                    .when(self.task_selection == Some(index), |el| el.bg(active))
+                    .hover(move |el| el.bg(hover))
+                    .child(
+                        Checkbox::new(("task-check", index))
+                            .checked(task.checked)
+                            .accessibility_label(task.label.clone())
+                            .tab_stop(false)
+                            .on_change(cx.listener(move |this, checked: &bool, window, cx| {
+                                this.toggle_task_row(index, target.clone(), *checked, window, cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("task-open", index))
+                            .flex_1()
+                            .min_w_0()
+                            .py_1()
+                            .cursor_pointer()
+                            .child(task.label.clone())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_task(index, open_target.clone(), window, cx)
+                            })),
+                    ),
+            );
+        }
+        v_flex()
+            .id("tasks-pane")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .track_focus(&self.tasks_focus)
+            .on_key_down(cx.listener(Self::on_task_key))
+            .child(
+                h_flex()
+                    .p_2()
+                    .gap_2()
+                    .child(
+                        Button::new("tasks-toggle-sidebar")
+                            .small()
+                            .ghost()
+                            .icon(IconName::PanelLeft)
+                            .selected(self.show_sidebar)
+                            .tooltip("Folders panel (Ctrl+B)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_sidebar = !this.show_sidebar;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("back-to-notes")
+                            .small()
+                            .ghost()
+                            .label("Back to Notes")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.tasks_visible = false;
+                                if this.current.is_some() && this.preview.is_none() {
+                                    this.focus_editor(window, cx);
+                                } else {
+                                    this.search.update(cx, |s, cx| s.focus(window, cx));
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Tasks"))
+                    .child(div().flex_1())
+                    .children([false, true].map(|completed| {
+                        let label = if completed { "Completed" } else { "Open" };
+                        let selected = self.tasks_completed == completed;
+                        Button::new(label)
+                            .small()
+                            .ghost()
+                            .selected(selected)
+                            .label(label)
+                            .when(selected, |el| el.track_focus(&self.task_filter_focus))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_task_filter(completed, window, cx)
+                            }))
+                    })),
+            )
+            .children(self.render_status(cx))
+            .when(rows.is_empty(), |el| {
+                let any_completed = self
+                    .store
+                    .notes
+                    .iter()
+                    .any(|note| note.tasks.iter().any(|task| task.checked));
+                let hint = if !self.tasks_completed && any_completed {
+                    "You're caught up."
+                } else if self.tasks_completed {
+                    "No completed tasks yet."
+                } else {
+                    "Choose Make task in a note to add a checklist item."
+                };
                 el.child(
-                    div()
-                        .p_2()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(self.status.clone()),
+                    v_flex()
+                        .p_4()
+                        .items_start()
+                        .gap_2()
+                        .child(div().text_color(muted).child(hint))
+                        .when(!self.tasks_completed && any_completed, |el| {
+                            el.child(
+                                Button::new("view-completed")
+                                    .small()
+                                    .ghost()
+                                    .label("View completed tasks")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_task_filter(true, window, cx)
+                                    })),
+                            )
+                        }),
                 )
             })
+            .child(list)
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1210,13 +1725,34 @@ impl NotesApp {
                     })),
             )
             .child(div().flex_1().min_w_0().when(has_note, |el| el.child(Input::new(&self.title))))
+            .when(self.return_to_tasks.is_some(), |el| {
+                el.child(
+                    Button::new("back-to-tasks")
+                        .small()
+                        .ghost()
+                        .label("Back to Tasks")
+                        .on_click(cx.listener(|this, _, window, cx| this.show_tasks(window, cx))),
+                )
+            })
+            .when(has_note && self.preview.is_none(), |el| {
+                el.child(
+                    Button::new("make-task")
+                        .small()
+                        .ghost()
+                        .label("Make task")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.edit_lines(edit::make_task, window, cx);
+                            this.focus_editor(window, cx);
+                        })),
+                )
+            })
             .when(has_note && markdown, |el| {
                 el.child(
                     Button::new("preview")
                         .small()
                         .ghost()
-                        .selected(self.preview)
-                        .icon(if self.preview { IconName::EyeOff } else { IconName::Eye })
+                        .selected(self.preview.is_some())
+                        .icon(if self.preview.is_some() { IconName::EyeOff } else { IconName::Eye })
                         .tooltip("Markdown preview (Ctrl+Shift+V)")
                         .on_click(
                             cx.listener(|this, _, window, cx| this.toggle_preview(window, cx)),
@@ -1272,6 +1808,9 @@ impl NotesApp {
     }
 
     fn toggle_zen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tasks_visible {
+            return;
+        }
         self.zen = !self.zen;
         if self.current.is_some() {
             self.focus_editor(window, cx);
@@ -1279,7 +1818,7 @@ impl NotesApp {
         cx.notify();
     }
 
-    fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_editor(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let note = self
             .current
@@ -1292,6 +1831,7 @@ impl NotesApp {
             .min_w_0()
             .h_full()
             .when(!self.zen, |el| el.child(self.render_toolbar(note.is_some(), cx)))
+            .children(self.render_status(cx))
             .when(self.zen, |el| {
                 el.child(
                     div().absolute().top_1().right_4().child(
@@ -1318,7 +1858,6 @@ impl NotesApp {
                     .child("Select a note, or press Ctrl+N to create one."),
             );
         };
-        let preview = self.preview && is_markdown(&note.path);
         let info = h_flex()
             .gap_3()
             .child(
@@ -1329,16 +1868,54 @@ impl NotesApp {
             )
             .children(note.tags.iter().map(|tag| format!("#{tag}")))
             .when(is_txt(&note.path), |el| el.child(txt_marker(muted)));
-        let body = if preview {
+        let body = if let Some(preview) = &mut self.preview {
+            if preview.source != note.content {
+                preview.source.clone_from(&note.content);
+                preview.state.update(cx, |state, cx| state.set_text(&preview.source, cx));
+            }
+            let state = preview.state.read(cx);
+            let list = state.list_state().clone();
+            let item_count = list.item_count();
+            let scroll_top = list.logical_scroll_top();
+            // The old parse can stay on screen while a large update parses.
+            let current_source = state.rendered_text().source() == note.content;
+            let path = note.path.clone();
+            let revision = note.revision.clone();
+            let app = cx.weak_entity();
             div()
-                .id("preview")
                 .flex_1()
                 .min_h_0()
                 .p_4()
+                // TextView resets its list during layout if the block count changes.
+                .with_dynamic_prepaint_order(move |_, _| {
+                    if list.item_count() != item_count {
+                        list.scroll_to(scroll_top);
+                    }
+                    [0].into_iter().collect()
+                })
+                .id("preview")
                 .child(
-                    TextView::markdown("note-preview", self.editor.read(cx).value())
+                    TextView::new(&preview.state)
                         .scrollable(true)
-                        .selectable(true),
+                        .selectable(true)
+                        .when(current_source, |view| {
+                            view.on_task_toggle(move |event, window, cx| {
+                                let target = TaskTarget {
+                                    path: path.clone(),
+                                    revision: revision.clone(),
+                                    marker: event.marker_range(),
+                                };
+                                app.update(cx, |this, cx| {
+                                    if this.preview.is_some()
+                                        && !this.tasks_visible
+                                        && this.current.as_ref() == Some(&target.path)
+                                    {
+                                        this.toggle_task(target, event.checked(), window, cx);
+                                    }
+                                })
+                                .ok();
+                            })
+                        }),
                 )
                 .into_any_element()
         } else {
@@ -1507,9 +2084,14 @@ impl Render for NotesApp {
             }))
             .on_action(cx.listener(|this, _: &ToggleZen, window, cx| this.toggle_zen(window, cx)))
             .on_action(|_: &ToggleFullscreen, window, _| window.toggle_fullscreen())
-            .when(self.show_sidebar && !self.zen, |el| el.child(self.render_sidebar(cx)))
-            .when(self.show_list && !self.zen, |el| el.child(self.render_list(cx)))
-            .child(self.render_editor(cx))
+            .when(self.show_sidebar && !self.zen, |el| {
+                el.child(self.render_sidebar(cx))
+            })
+            .when(self.show_list && !self.zen && !self.tasks_visible, |el| {
+                el.child(self.render_list(cx))
+            })
+            .when(self.tasks_visible, |el| el.child(self.render_tasks(cx)))
+            .when(!self.tasks_visible, |el| el.child(self.render_editor(cx)))
             .when(self.overlay != Overlay::None, |el| el.child(self.render_overlay(cx)))
     }
 }

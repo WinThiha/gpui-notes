@@ -104,6 +104,111 @@ pub fn insert_line(text: &str, sel: Range<usize>, above: bool) -> Edit {
     }
 }
 
+pub fn make_task(text: &str, sel: Range<usize>) -> Option<Edit> {
+    let start = line_start(text, sel.start);
+    let end = line_end(text, start);
+    let line = text[start..end].trim_end_matches('\r');
+    let mut body = line.trim_start_matches([' ', '\t']);
+    while let Some(quoted) = body.strip_prefix('>') {
+        body = quoted.trim_start_matches([' ', '\t']);
+    }
+    let prefix = &line[..line.len() - body.len()];
+    let quote_prefix = prefix.trim_end_matches([' ', '\t']);
+    // Preserve a paragraph break after a task captured on a blank line.
+    let separator = if body.is_empty()
+        && end < text.len()
+        && !text[end + 1..line_end(text, end + 1)]
+            .trim_matches([' ', '\t', '\r', '>'])
+            .is_empty()
+    {
+        Some(if text[..end].ends_with('\r') {
+            "\r\n"
+        } else {
+            "\n"
+        })
+    } else {
+        None
+    };
+    let bytes = body.as_bytes();
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    let list_marker = match bytes {
+        [b'-' | b'+' | b'*', ..] => 1,
+        _ if (1..=9).contains(&digits) && matches!(bytes.get(digits), Some(b'.' | b')')) => {
+            digits + 1
+        }
+        _ => 0,
+    };
+    let insert = if list_marker > 0 && body.len() == list_marker {
+        body = "";
+        " [ ] "
+    } else if list_marker > 0 && body[list_marker..].starts_with([' ', '\t']) {
+        body = body[list_marker..].trim_start_matches([' ', '\t']);
+        if matches!(
+            body.as_bytes(),
+            [b'[', b' ' | b'\t' | b'x' | b'X', b']', ..]
+        ) && (body.len() == 3 || body[3..].starts_with([' ', '\t']))
+        {
+            return None;
+        }
+        "[ ] "
+    } else {
+        "- [ ] "
+    };
+    let at = start + line.len() - body.len();
+    let task_edit = |range: Range<usize>, mut replacement: String| {
+        let cursor = range.start + replacement.len();
+        if let Some(newline) = separator {
+            replacement.push_str(newline);
+            replacement.push_str(quote_prefix);
+        }
+        Edit {
+            range,
+            text: replacement,
+            select: cursor..cursor,
+        }
+    };
+
+    let edit = task_edit(at..at, insert.into());
+    let indent = &prefix[quote_prefix.len()..];
+    let indented_blank =
+        insert == "- [ ] " && body.is_empty() && (indent.len() >= 4 || indent.contains('\t'));
+    let ordered = start > 0 && digits > 0 && insert != "- [ ] " && &bytes[..digits] != b"1";
+    if (indented_blank || ordered) && !indexes_task(text, &edit, body.is_empty()) {
+        let (range, replacement) = if indented_blank {
+            // Keep indentation that forms a nested item. Remove it if it forms code instead.
+            let quote_end = start + quote_prefix.len() + usize::from(!quote_prefix.is_empty());
+            (quote_end..at, insert.to_string())
+        } else {
+            // An ordered list must start at 1 to interrupt a paragraph.
+            let newline = if text[..start].ends_with("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let replacement = format!("{quote_prefix}{newline}{}{insert}", &text[start..at]);
+            (start..at, replacement)
+        };
+        let fallback = task_edit(range, replacement);
+        if indexes_task(text, &fallback, body.is_empty()) {
+            return Some(fallback);
+        }
+    }
+    Some(edit)
+}
+
+fn indexes_task(text: &str, edit: &Edit, empty: bool) -> bool {
+    let mut probe = text.to_owned();
+    probe.replace_range(edit.range.clone(), &edit.text);
+    let cursor = edit.select.start;
+    if empty {
+        // An empty marker becomes a task after the user types its label.
+        probe.insert(cursor, 'x');
+    }
+    crate::tasks::index(&probe)
+        .iter()
+        .any(|task| task.marker.start == cursor - "[ ] ".len())
+}
+
 /// Ctrl+D: with nothing selected, the word under the cursor; otherwise the
 /// next occurrence of the selected text, wrapping around.
 pub fn next_occurrence(text: &str, sel: Range<usize>) -> Option<Range<usize>> {
