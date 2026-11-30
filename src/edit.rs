@@ -105,7 +105,34 @@ pub fn insert_line(text: &str, sel: Range<usize>, above: bool) -> Edit {
 }
 
 pub fn make_task(text: &str, sel: Range<usize>) -> Option<Edit> {
-    let start = line_start(text, sel.start);
+    let selected = block(text, &sel);
+    if !text[selected.clone()].contains('\n') {
+        return make_line_task(text, selected.start);
+    }
+
+    let mut updated = text.to_owned();
+    let mut end = selected.end;
+    let mut start = selected.start;
+    for line in text[selected.clone()].split('\n') {
+        let mut next = start + line.len() + 1;
+        if !line.trim().is_empty() {
+            if let Some(edit) = make_line_task(&updated, start) {
+                next = next - edit.range.len() + edit.text.len();
+                end = end - edit.range.len() + edit.text.len();
+                updated.replace_range(edit.range, &edit.text);
+            }
+        }
+        start = next;
+    }
+    let selection = selected.start..end;
+    (updated != text).then(|| Edit {
+        range: selected,
+        text: updated[selection.clone()].to_owned(),
+        select: selection,
+    })
+}
+
+fn make_line_task(text: &str, start: usize) -> Option<Edit> {
     let end = line_end(text, start);
     let line = text[start..end].trim_end_matches('\r');
     let mut body = line.trim_start_matches([' ', '\t']);

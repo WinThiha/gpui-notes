@@ -9,11 +9,10 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{
     Editor, EditorState, Input, InputEvent, InputState, Position, Redo, RopeExt,
 };
@@ -231,6 +230,7 @@ struct NotesApp {
     return_to_tasks: Option<TaskSelection>,
     tasks_completed: bool,
     task_selection: Option<usize>,
+    departing_tasks: Vec<(PathBuf, usize, Instant)>,
     tasks_focus: FocusHandle,
     task_filter_focus: FocusHandle,
     tasks_scroll: ScrollHandle,
@@ -289,6 +289,7 @@ impl NotesApp {
             return_to_tasks: None,
             tasks_completed: false,
             task_selection: None,
+            departing_tasks: Vec::new(),
             tasks_focus: cx.focus_handle(),
             task_filter_focus: cx.focus_handle(),
             tasks_scroll: ScrollHandle::new(),
@@ -1010,6 +1011,16 @@ impl NotesApp {
 
     // ---- tasks workspace ----
 
+    fn task_count(&self, completed: bool) -> usize {
+        self.store.notes.iter().flat_map(|note| &note.tasks)
+            .filter(|task| task.checked == completed).count()
+    }
+
+    fn departure(&self, path: &Path, marker: usize) -> Option<Instant> {
+        self.departing_tasks.iter().find(|(p, m, _)| p == path && *m == marker)
+            .map(|(_, _, started)| *started)
+    }
+
     fn task_rows(&self) -> Vec<(&Note, &NoteTask)> {
         let mut notes: Vec<_> = self.store.notes.iter().collect();
         notes.sort_by(|a, b| (&a.title, &a.folder, &a.path).cmp(&(&b.title, &b.folder, &b.path)));
@@ -1018,7 +1029,7 @@ impl NotesApp {
             .flat_map(|note| {
                 note.tasks
                     .iter()
-                    .filter(|task| task.checked == self.tasks_completed)
+                    .filter(move |task| task.checked == self.tasks_completed || self.departure(&note.path, task.marker.start).is_some())
                     .map(move |task| (note, task))
             })
             .collect()
@@ -1069,6 +1080,7 @@ impl NotesApp {
 
     fn set_task_filter(&mut self, completed: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.tasks_completed != completed {
+            self.departing_tasks.clear();
             self.tasks_completed = completed;
             self.task_selection = None;
             self.tasks_scroll = ScrollHandle::new();
@@ -1181,7 +1193,41 @@ impl NotesApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.toggle_task(target, checked, window, cx);
+        let path = target.path.clone();
+        let marker = target.marker.start;
+        self.departing_tasks.retain(|(p, m, _)| p != &path || *m != marker);
+        if self.toggle_task(target, checked, window, cx) && checked != self.tasks_completed {
+            let started = Instant::now();
+            self.departing_tasks.push((path.clone(), marker, started));
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(16)).await;
+                    let active = this.update_in(cx, |this, window, cx| {
+                        if this.departure(&path, marker) != Some(started) {
+                            return false;
+                        }
+                        cx.notify();
+                        if started.elapsed() < Duration::from_millis(300) {
+                            return true;
+                        }
+                        let removed = this.task_rows().iter().position(|(note, task)|
+                            note.path == path && task.marker.start == marker);
+                        this.departing_tasks.retain(|(p, m, _)| p != &path || *m != marker);
+                        if let (Some(row), Some(selected)) = (removed, this.task_selection) {
+                            let count = this.task_rows().len();
+                            this.task_selection = count.checked_sub(1).map(|last|
+                                (selected - usize::from(selected > row)).min(last));
+                            if this.tasks_visible && this.tasks_focus.is_focused(window) {
+                                this.focus_tasks(window, cx);
+                                this.reveal_task_selection();
+                            }
+                        }
+                        false
+                    }).unwrap_or(false);
+                    if !active { break; }
+                }
+            }).detach();
+        }
         self.task_selection = Some(row);
         self.focus_tasks(window, cx);
         self.reveal_task_selection();
@@ -1193,14 +1239,20 @@ impl NotesApp {
         checked: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let result = self
             .store
             .toggle_task(&target.path, &target.revision, target.marker, checked);
         self.update_task_note(&target.path, window, cx);
         match result {
-            Ok(()) => self.status = SharedString::default(),
-            Err(err) => self.fail("Could not update task", err, cx),
+            Ok(()) => {
+                self.status = SharedString::default();
+                true
+            }
+            Err(err) => {
+                self.fail("Could not update task", err, cx);
+                false
+            }
         }
     }
 
@@ -1282,7 +1334,7 @@ impl NotesApp {
         let (hover, active, muted) = (theme.list_hover, theme.list_active, theme.muted_foreground);
         h_flex()
             .id(id)
-            .h(px(28.))
+            .h(px(32.))
             .pl(px(12. + 14. * depth as f32))
             .pr_3()
             .gap_2()
@@ -1341,14 +1393,15 @@ impl NotesApp {
         rows = rows.child(
             h_flex()
                 .id("tasks")
-                .h(px(28.))
+                .h(px(32.))
                 .px_3()
                 .gap_2()
                 .cursor_pointer()
                 .when(self.tasks_visible, |el| el.bg(cx.theme().list_active))
                 .hover(|el| el.bg(cx.theme().list_hover))
                 .child(Icon::new(IconName::Check).small().text_color(muted))
-                .child("Tasks")
+                .child(div().flex_1().child("Tasks"))
+                .child(div().text_xs().text_color(muted).child(self.task_count(false).to_string()))
                 .on_click(cx.listener(|this, _, window, cx| this.show_tasks(window, cx))),
         );
         rows = rows.child(header("FOLDERS"));
@@ -1466,6 +1519,8 @@ impl NotesApp {
                         .pb_1()
                         .child(
                             div()
+                                .text_xs()
+                                .text_color(muted)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(note.title.clone()),
                         )
@@ -1479,33 +1534,46 @@ impl NotesApp {
             }
             let target = TaskTarget::new(note, task.marker.clone());
             let open_target = target.clone();
+            let next_checked = !task.checked;
+            let (label, action) = if task.checked {
+                ("Add back", "Add back to open tasks")
+            } else {
+                ("Done", "Mark task done")
+            };
+            let progress = self.departure(&note.path, task.marker.start).map_or(0., |start|
+                ((start.elapsed().as_secs_f32() - 0.12) / 0.18).clamp(0., 1.));
+
             list = list.child(
                 h_flex()
                     .id(("task-row", index))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_task(index, open_target.clone(), window, cx)
+                    }))
                     .gap_2()
                     .px_4()
-                    .min_h(px(32.))
+                    .min_h(px(38.))
+                    .w_full()
+                    .items_start()
+                    .py_1()
+                    .opacity(1. - 0.8 * progress)
                     .when(self.task_selection == Some(index), |el| el.bg(active))
                     .hover(move |el| el.bg(hover))
+                    .child(div().flex_1().min_w_0().py_1().child(task.label.clone()))
                     .child(
-                        Checkbox::new(("task-check", index))
-                            .checked(task.checked)
-                            .accessibility_label(task.label.clone())
+                        Button::new(("task-status", index))
+                            .small()
+                            .outline()
+                            .rounded(px(14.))
+                            .w(px(84.))
+                            .flex_shrink_0()
+                            .label(label)
+                            .tooltip(action)
+                            .accessibility_label(format!("{action}: {}", task.label))
                             .tab_stop(false)
-                            .on_change(cx.listener(move |this, checked: &bool, window, cx| {
-                                this.toggle_task_row(index, target.clone(), *checked, window, cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(("task-open", index))
-                            .flex_1()
-                            .min_w_0()
-                            .py_1()
-                            .cursor_pointer()
-                            .child(task.label.clone())
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_task(index, open_target.clone(), window, cx)
+                                cx.stop_propagation();
+                                this.toggle_task_row(index, target.clone(), next_checked, window, cx)
                             })),
                     ),
             );
@@ -1557,7 +1625,7 @@ impl NotesApp {
                             .small()
                             .ghost()
                             .selected(selected)
-                            .label(label)
+                            .label(format!("{label}  {}", self.task_count(completed)))
                             .when(selected, |el| el.track_focus(&self.task_filter_focus))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.set_task_filter(completed, window, cx)
@@ -1576,7 +1644,7 @@ impl NotesApp {
                 } else if self.tasks_completed {
                     "No completed tasks yet."
                 } else {
-                    "Choose Make task in a note to add a checklist item."
+                    "Select lines in a note and choose Make tasks."
                 };
                 el.child(
                     v_flex()
@@ -1635,7 +1703,7 @@ impl NotesApp {
                         v_flex()
                             .id(ix)
                             .w_full()
-                            .h(px(52.))
+                            .h(px(58.))
                             .px_3()
                             .justify_center()
                             .border_b_1()
@@ -1739,7 +1807,9 @@ impl NotesApp {
                     Button::new("make-task")
                         .small()
                         .ghost()
-                        .label("Make task")
+                        .icon(IconName::Check)
+                        .label("Make tasks")
+                        .tooltip("Create a task from each selected line")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.edit_lines(edit::make_task, window, cx);
                             this.focus_editor(window, cx);
