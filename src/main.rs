@@ -5,7 +5,7 @@ mod single;
 mod store;
 mod tasks;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1021,15 +1021,28 @@ impl NotesApp {
             .map(|(_, _, started)| *started)
     }
 
+    fn departing_set(&self) -> HashSet<(&Path, usize)> {
+        self.departing_tasks
+            .iter()
+            .map(|(p, m, _)| (p.as_path(), *m))
+            .collect()
+    }
+
     fn task_rows(&self) -> Vec<(&Note, &NoteTask)> {
+        let completed = self.tasks_completed;
+        let departing = self.departing_set();
+        let departing = &departing;
         let mut notes: Vec<_> = self.store.notes.iter().collect();
         notes.sort_by(|a, b| (&a.title, &a.folder, &a.path).cmp(&(&b.title, &b.folder, &b.path)));
         notes
             .into_iter()
-            .flat_map(|note| {
+            .flat_map(move |note| {
                 note.tasks
                     .iter()
-                    .filter(move |task| task.checked == self.tasks_completed || self.departure(&note.path, task.marker.start).is_some())
+                    .filter(move |task| {
+                        task.checked == completed
+                            || departing.contains(&(note.path.as_path(), task.marker.start))
+                    })
                     .map(move |task| (note, task))
             })
             .collect()
@@ -1101,9 +1114,70 @@ impl NotesApp {
         self.tasks_scroll.scroll_to_item(index + groups);
     }
 
+    fn task_swap_partner(
+        &self,
+        rows: &[(&Note, &NoteTask)],
+        index: usize,
+        move_down: bool,
+    ) -> Option<usize> {
+        if self.tasks_completed {
+            return None;
+        }
+        let (note, task) = *rows.get(index)?;
+        let list_id = task.list_id?;
+        let departing = self.departing_set();
+        if departing.contains(&(note.path.as_path(), task.marker.start)) {
+            return None;
+        }
+        if move_down {
+            for j in (index + 1)..rows.len() {
+                let (other_note, other_task) = rows[j];
+                if other_note.path != note.path {
+                    break;
+                }
+                if departing.contains(&(other_note.path.as_path(), other_task.marker.start)) {
+                    continue;
+                }
+                if other_task.list_id == Some(list_id) {
+                    return Some(j);
+                }
+            }
+        } else {
+            for j in (0..index).rev() {
+                let (other_note, other_task) = rows[j];
+                if other_note.path != note.path {
+                    break;
+                }
+                if departing.contains(&(other_note.path.as_path(), other_task.marker.start)) {
+                    continue;
+                }
+                if other_task.list_id == Some(list_id) {
+                    return Some(j);
+                }
+            }
+        }
+        None
+    }
+
     fn on_task_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let rows = self.task_rows();
+        let alt_only = event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.shift
+            && !event.keystroke.modifiers.platform;
         match event.keystroke.key.as_str() {
+            "up" | "down" if alt_only && self.tasks_focus.is_focused(window) => {
+                let Some(i) = self.task_selection else { return };
+                let move_down = event.keystroke.key == "down";
+                let Some(partner) = self.task_swap_partner(&rows, i, move_down) else {
+                    cx.stop_propagation();
+                    return;
+                };
+                let (note, task) = rows[i];
+                let target = TaskTarget::new(note, task.marker.clone());
+                let partner_marker = rows[partner].1.marker.clone();
+                self.move_task_row(i, target, partner_marker, window, cx);
+            }
             "up" | "down" if !rows.is_empty() => {
                 let last = rows.len() - 1;
                 self.task_selection = Some(if event.keystroke.key == "up" {
@@ -1132,6 +1206,43 @@ impl NotesApp {
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    fn move_task_row(
+        &mut self,
+        row: usize,
+        target: TaskTarget,
+        partner_marker: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.departing_tasks.retain(|(p, _, _)| p != &target.path);
+        let result = self.store.swap_tasks(
+            &target.path,
+            &target.revision,
+            target.marker,
+            partner_marker,
+        );
+        self.update_task_note(&target.path, window, cx);
+        match result {
+            Ok(new_marker_start) => {
+                self.status = SharedString::default();
+                self.task_selection = self
+                    .task_rows()
+                    .iter()
+                    .position(|(note, task)| {
+                        note.path == target.path && task.marker.start == new_marker_start
+                    })
+                    .or(Some(row));
+            }
+            Err(err) => {
+                self.task_selection = Some(row);
+                self.fail("Could not reorder task", err, cx);
+            }
+        }
+        self.focus_tasks(window, cx);
+        self.reveal_task_selection();
+        cx.notify();
     }
 
     fn open_task(
@@ -1499,8 +1610,42 @@ impl NotesApp {
 
     fn render_tasks(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let (muted, active, hover) = (theme.muted_foreground, theme.list_active, theme.list_hover);
+        let (fg, muted, active, hover, border, header_bg, card_bg) = (
+            theme.foreground,
+            theme.muted_foreground,
+            theme.list_active,
+            theme.list_hover,
+            theme.border,
+            theme.sidebar,
+            theme.background,
+        );
         let rows = self.task_rows();
+        let departing: HashMap<(&Path, usize), Instant> = self
+            .departing_tasks
+            .iter()
+            .map(|(p, m, started)| ((p.as_path(), *m), *started))
+            .collect();
+        let mut up_partners = vec![None; rows.len()];
+        let mut down_partners = vec![None; rows.len()];
+        if !self.tasks_completed {
+            let mut last_in_list: HashMap<usize, usize> = HashMap::new();
+            let mut current_note: Option<&PathBuf> = None;
+            for (index, (note, task)) in rows.iter().enumerate() {
+                if current_note != Some(&note.path) {
+                    current_note = Some(&note.path);
+                    last_in_list.clear();
+                }
+                if departing.contains_key(&(note.path.as_path(), task.marker.start)) {
+                    continue;
+                }
+                if let Some(list_id) = task.list_id
+                    && let Some(prev) = last_in_list.insert(list_id, index)
+                {
+                    up_partners[index] = Some(prev);
+                    down_partners[prev] = Some(index);
+                }
+            }
+        }
         let mut list = v_flex()
             .id("task-rows")
             .flex_1()
@@ -1508,30 +1653,71 @@ impl NotesApp {
             .overflow_y_scroll()
             .track_scroll(&self.tasks_scroll);
         let mut group = None;
+        let mut group_num: usize = 0;
         for (index, (note, task)) in rows.iter().enumerate() {
             if group != Some(&note.path) {
+                let is_first_group = group.is_none();
                 group = Some(&note.path);
+                group_num = 0;
+                let group_count = rows[index..]
+                    .iter()
+                    .take_while(|(n, _)| n.path == note.path)
+                    .count();
                 list = list.child(
                     h_flex()
-                        .gap_2()
+                        .w_full()
+                        .justify_center()
                         .px_4()
-                        .pt_3()
-                        .pb_1()
+                        .pt(px(if is_first_group { 12. } else { 18. }))
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(note.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(folder_label(&note.folder).to_owned()),
+                            h_flex()
+                                .w_full()
+                                .max_w(px(860.))
+                                .gap_2()
+                                .px_3()
+                                .py_2()
+                                .items_center()
+                                .bg(header_bg)
+                                .border_1()
+                                .border_color(border)
+                                .rounded_t(px(8.))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_sm()
+                                        .text_color(fg)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(note.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(format!("· {}", folder_label(&note.folder))),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .px_2()
+                                        .py(px(1.))
+                                        .rounded(px(10.))
+                                        .border_1()
+                                        .border_color(border)
+                                        .child(group_count.to_string()),
+                                ),
                         ),
                 );
             }
+            group_num += 1;
+            let is_last_in_group = rows
+                .get(index + 1)
+                .is_none_or(|(next_note, _)| next_note.path != note.path);
+            let is_last_overall = index + 1 == rows.len();
+            let selected = self.task_selection == Some(index);
             let target = TaskTarget::new(note, task.marker.clone());
             let open_target = target.clone();
             let next_checked = !task.checked;
@@ -1540,41 +1726,207 @@ impl NotesApp {
             } else {
                 ("Done", "Mark task done")
             };
-            let progress = self.departure(&note.path, task.marker.start).map_or(0., |start|
-                ((start.elapsed().as_secs_f32() - 0.12) / 0.18).clamp(0., 1.));
+            let progress = departing
+                .get(&(note.path.as_path(), task.marker.start))
+                .map_or(0., |start| {
+                    ((start.elapsed().as_secs_f32() - 0.12) / 0.18).clamp(0., 1.)
+                });
+
+            let leading = if self.tasks_completed {
+                div()
+                    .w(px(22.))
+                    .h(px(20.))
+                    .mt(px(2.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(header_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(Icon::new(IconName::Check).small().text_color(muted))
+                    .into_any_element()
+            } else {
+                div()
+                    .min_w(px(22.))
+                    .h(px(20.))
+                    .mt(px(2.))
+                    .px_1()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(if selected { fg } else { border })
+                    .bg(if selected { active } else { header_bg })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if selected { fg } else { muted })
+                    .child(group_num.to_string())
+                    .into_any_element()
+            };
+
+            let up_partner = up_partners[index];
+            let down_partner = down_partners[index];
+            let reorder_controls = (up_partner.is_some() || down_partner.is_some()).then(|| {
+                let up_el = if let Some(partner_idx) = up_partner {
+                    let move_target = target.clone();
+                    let partner_marker = rows[partner_idx].1.marker.clone();
+                    Button::new(("task-up", index))
+                        .xsmall()
+                        .ghost()
+                        .w(px(24.))
+                        .label("↑")
+                        .tooltip("Move task up (Alt+Up)")
+                        .accessibility_label(format!("Move task up: {}", task.label))
+                        .tab_stop(false)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.move_task_row(
+                                index,
+                                move_target.clone(),
+                                partner_marker.clone(),
+                                window,
+                                cx,
+                            )
+                        }))
+                        .into_any_element()
+                } else {
+                    div()
+                        .w(px(24.))
+                        .h(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(muted)
+                        .opacity(0.25)
+                        .child("↑")
+                        .into_any_element()
+                };
+                let down_el = if let Some(partner_idx) = down_partner {
+                    let move_target = target.clone();
+                    let partner_marker = rows[partner_idx].1.marker.clone();
+                    Button::new(("task-down", index))
+                        .xsmall()
+                        .ghost()
+                        .w(px(24.))
+                        .label("↓")
+                        .tooltip("Move task down (Alt+Down)")
+                        .accessibility_label(format!("Move task down: {}", task.label))
+                        .tab_stop(false)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.move_task_row(
+                                index,
+                                move_target.clone(),
+                                partner_marker.clone(),
+                                window,
+                                cx,
+                            )
+                        }))
+                        .into_any_element()
+                } else {
+                    div()
+                        .w(px(24.))
+                        .h(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(muted)
+                        .opacity(0.25)
+                        .child("↓")
+                        .into_any_element()
+                };
+                h_flex()
+                    .id(("task-reorder", index))
+                    .gap_1()
+                    .mt(px(2.))
+                    .items_center()
+                    .flex_shrink_0()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(up_el)
+                    .child(down_el)
+            });
 
             list = list.child(
                 h_flex()
-                    .id(("task-row", index))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_task(index, open_target.clone(), window, cx)
-                    }))
-                    .gap_2()
-                    .px_4()
-                    .min_h(px(38.))
                     .w_full()
-                    .items_start()
-                    .py_1()
-                    .opacity(1. - 0.8 * progress)
-                    .when(self.task_selection == Some(index), |el| el.bg(active))
-                    .hover(move |el| el.bg(hover))
-                    .child(div().flex_1().min_w_0().py_1().child(task.label.clone()))
+                    .justify_center()
+                    .px_4()
+                    .when(is_last_overall, |el| el.pb(px(20.)))
                     .child(
-                        Button::new(("task-status", index))
-                            .small()
-                            .outline()
-                            .rounded(px(14.))
-                            .w(px(84.))
-                            .flex_shrink_0()
-                            .label(label)
-                            .tooltip(action)
-                            .accessibility_label(format!("{action}: {}", task.label))
-                            .tab_stop(false)
+                        h_flex()
+                            .id(("task-row", index))
+                            .relative()
+                            .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.toggle_task_row(index, target.clone(), next_checked, window, cx)
-                            })),
+                                this.open_task(index, open_target.clone(), window, cx)
+                            }))
+                            .w_full()
+                            .max_w(px(860.))
+                            .gap_3()
+                            .px_3()
+                            .py_2()
+                            .min_h(px(44.))
+                            .items_start()
+                            .bg(card_bg)
+                            .border_l_1()
+                            .border_r_1()
+                            .border_b_1()
+                            .border_color(border)
+                            .when(is_last_in_group, |el| el.rounded_b(px(8.)))
+                            .overflow_hidden()
+                            .opacity(1. - 0.8 * progress)
+                            .when(selected, |el| el.bg(active))
+                            .hover(move |el| el.bg(hover))
+                            .when(selected, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_0()
+                                        .bottom_0()
+                                        .w(px(3.))
+                                        .bg(fg)
+                                        .opacity(0.65),
+                                )
+                            })
+                            .child(leading)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .pt(px(2.))
+                                    .when(self.tasks_completed, |el| el.text_color(muted))
+                                    .child(task.label.clone()),
+                            )
+                            .children(reorder_controls)
+                            .child(
+                                Button::new(("task-status", index))
+                                    .small()
+                                    .outline()
+                                    .rounded(px(14.))
+                                    .w(px(84.))
+                                    .flex_shrink_0()
+                                    .label(label)
+                                    .tooltip(action)
+                                    .accessibility_label(format!("{action}: {}", task.label))
+                                    .tab_stop(false)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_task_row(
+                                            index,
+                                            target.clone(),
+                                            next_checked,
+                                            window,
+                                            cx,
+                                        )
+                                    })),
+                            ),
                     ),
             );
         }
@@ -1589,6 +1941,8 @@ impl NotesApp {
                 h_flex()
                     .p_2()
                     .gap_2()
+                    .border_b_1()
+                    .border_color(border)
                     .child(
                         Button::new("tasks-toggle-sidebar")
                             .small()
