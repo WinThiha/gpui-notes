@@ -15,7 +15,7 @@ use crate::settings::{
 };
 use crate::shortcuts::{
     BUILTIN_SHORTCUTS, SHORTCUTS, ShortcutCategory, ShortcutConflict, active_bindings,
-    find_conflict, format_binding, is_customized, keystroke_to_stroke, remove_binding,
+    find_conflicts, format_binding, is_customized, keystroke_to_stroke, remove_binding,
     reset_all_shortcuts, reset_shortcut, set_binding, validate_sequence,
 };
 
@@ -53,7 +53,7 @@ pub struct ShortcutRecorder {
     pub slot: Option<usize>,
     pub strokes: Vec<String>,
     pub error: Option<String>,
-    pub conflict: Option<ShortcutConflict>,
+    pub conflicts: Vec<ShortcutConflict>,
 }
 
 impl ShortcutRecorder {
@@ -63,7 +63,7 @@ impl ShortcutRecorder {
             slot,
             strokes: Vec::new(),
             error: None,
-            conflict: None,
+            conflicts: Vec::new(),
         }
     }
 
@@ -91,16 +91,16 @@ impl NotesApp {
         }
     }
 
-    fn on_recorder_key(
+    /// Invoked from `cx.intercept_keystrokes` before GPUI action/chord dispatch
+    /// so already-bound global shortcuts and chord prefixes are captured cleanly.
+    pub(crate) fn handle_recorder_keystroke(
         &mut self,
-        event: &KeyDownEvent,
-        _window: &mut Window,
+        ks: &Keystroke,
         cx: &mut Context<Self>,
     ) {
         let Some(rec) = self.recorder.as_mut() else {
             return;
         };
-        let ks = &event.keystroke;
         let no_mods = !ks.modifiers.control
             && !ks.modifiers.alt
             && !ks.modifiers.shift
@@ -108,48 +108,45 @@ impl NotesApp {
 
         if no_mods && ks.key.eq_ignore_ascii_case("escape") {
             self.recorder = None;
-            cx.stop_propagation();
             cx.notify();
             return;
         }
         if no_mods && ks.key.eq_ignore_ascii_case("backspace") {
             rec.strokes.clear();
             rec.error = None;
-            rec.conflict = None;
-            cx.stop_propagation();
+            rec.conflicts.clear();
             cx.notify();
             return;
         }
 
         let Some(stroke) = keystroke_to_stroke(ks) else {
-            // Modifier-only press: ignore without propagating.
-            cx.stop_propagation();
+            // Modifier-only press: ignore.
             return;
         };
 
-        if rec.strokes.len() >= 2 {
+        if rec.strokes.len() >= 2 || rec.error.is_some() {
             rec.strokes.clear();
         }
         rec.strokes.push(stroke);
 
         let action_id = rec.action_id;
+        let slot = rec.slot;
         let strokes = rec.strokes.clone();
         match validate_sequence(&strokes) {
             Ok(normalized) => {
-                let conflict = find_conflict(&self.settings, action_id, &normalized);
+                let conflicts = find_conflicts(&self.settings, action_id, slot, &normalized);
                 if let Some(rec) = self.recorder.as_mut() {
                     rec.error = None;
-                    rec.conflict = conflict;
+                    rec.conflicts = conflicts;
                 }
             }
             Err(msg) => {
                 if let Some(rec) = self.recorder.as_mut() {
                     rec.error = Some(msg.to_string());
-                    rec.conflict = None;
+                    rec.conflicts.clear();
                 }
             }
         }
-        cx.stop_propagation();
         cx.notify();
     }
 
@@ -168,18 +165,33 @@ impl NotesApp {
             }
         };
 
-        if let Some(conflict) = find_conflict(&self.settings, rec.action_id, &normalized) {
+        let conflicts = find_conflicts(&self.settings, rec.action_id, rec.slot, &normalized);
+        let mut target_slot = rec.slot;
+        if !conflicts.is_empty() {
             if !replace_conflict {
                 if let Some(active) = self.recorder.as_mut() {
-                    active.conflict = Some(conflict);
+                    active.conflicts = conflicts;
                 }
                 cx.notify();
                 return;
             }
-            remove_binding(&mut self.settings, conflict.action_id, &conflict.binding);
+            for conflict in conflicts {
+                if conflict.action_id == rec.action_id
+                    && let Some(slot_idx) = target_slot
+                {
+                    let current = active_bindings(&self.settings, rec.action_id);
+                    if let Some(removed_idx) =
+                        current.iter().position(|b| b == &conflict.binding)
+                        && removed_idx < slot_idx
+                    {
+                        target_slot = Some(slot_idx - 1);
+                    }
+                }
+                remove_binding(&mut self.settings, conflict.action_id, &conflict.binding);
+            }
         }
 
-        set_binding(&mut self.settings, rec.action_id, rec.slot, Some(normalized));
+        set_binding(&mut self.settings, rec.action_id, target_slot, Some(normalized));
         self.recorder = None;
         self.apply_shortcuts(cx);
         self.save_settings(cx);
@@ -594,7 +606,7 @@ impl NotesApp {
             _ => "Chord captured — click Save",
         };
         let can_save = !rec.strokes.is_empty() && rec.error.is_none();
-        let has_conflict = rec.conflict.is_some();
+        let has_conflict = !rec.conflicts.is_empty();
 
         v_flex()
             .w_full()
@@ -606,7 +618,6 @@ impl NotesApp {
             .border_color(border)
             .key_context("ShortcutRecorder")
             .track_focus(&self.recorder_focus)
-            .on_key_down(cx.listener(Self::on_recorder_key))
             .child(
                 h_flex()
                     .w_full()
@@ -674,32 +685,44 @@ impl NotesApp {
                     .text_color(fg)
                     .child(err.clone())
             }))
-            .children(rec.conflict.as_ref().map(|conflict| {
-                let message = if conflict.is_prefix_collision {
-                    format!(
-                        "Conflicts with chord \"{}\" on {}.",
-                        format_binding(&conflict.binding),
-                        conflict.action_label
-                    )
+            .when(!rec.conflicts.is_empty(), |el| {
+                let message = if rec.conflicts.len() == 1 {
+                    let conflict = &rec.conflicts[0];
+                    if conflict.is_prefix_collision {
+                        format!(
+                            "Conflicts with chord \"{}\" on {}.",
+                            format_binding(&conflict.binding),
+                            conflict.action_label
+                        )
+                    } else {
+                        format!("Already assigned to {}.", conflict.action_label)
+                    }
                 } else {
-                    format!("Already assigned to {}.", conflict.action_label)
+                    let details: Vec<String> = rec
+                        .conflicts
+                        .iter()
+                        .map(|c| format!("{} ({})", c.action_label, format_binding(&c.binding)))
+                        .collect();
+                    format!("Conflicts with {}.", details.join(", "))
                 };
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_xs().text_color(fg).child(message))
-                    .child(
-                        Button::new("rec-replace")
-                            .xsmall()
-                            .primary()
-                            .label("Replace")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.commit_recorded_shortcut(true, cx)
-                            })),
-                    )
-            }))
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_xs().text_color(fg).child(message))
+                        .child(
+                            Button::new("rec-replace")
+                                .xsmall()
+                                .primary()
+                                .label("Replace")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.commit_recorded_shortcut(true, cx)
+                                })),
+                        ),
+                )
+            })
             .into_any_element()
     }
 

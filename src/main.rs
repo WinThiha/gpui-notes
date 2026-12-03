@@ -287,7 +287,24 @@ impl NotesApp {
         });
 
         let editor_sub = cx.subscribe_in(&editor, window, Self::on_editor_event);
+        let weak_app = cx.weak_entity();
+        let keystroke_sub = cx.intercept_keystrokes(move |event, _window, cx| {
+            let intercepted = weak_app
+                .update(cx, |this, cx| {
+                    if this.workspace == Workspace::Settings && this.recorder.is_some() {
+                        this.handle_recorder_keystroke(&event.keystroke, cx);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if intercepted {
+                cx.stop_propagation();
+            }
+        });
         let subs = vec![
+            keystroke_sub,
             cx.subscribe_in(&search, window, Self::on_search_event),
             cx.subscribe_in(&title, window, Self::on_title_event),
             cx.subscribe_in(&overlay_input, window, Self::on_overlay_event),
@@ -2768,9 +2785,13 @@ impl NotesApp {
                 }))
                 .flex_1()
                 .min_h_0()
-                .text_size(px(self.settings.editor.font_size as f32))
                 .when(!self.zen, |el| el.p_2())
-                .child(Editor::new(&self.editor).h_full().bordered(!self.zen))
+                .child(
+                    Editor::new(&self.editor)
+                        .h_full()
+                        .bordered(!self.zen)
+                        .text_size(px(self.settings.editor.font_size as f32)),
+                )
                 .into_any_element()
         };
         column

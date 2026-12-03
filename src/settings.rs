@@ -119,8 +119,17 @@ impl Settings {
             self.general.notes_dir = None;
         }
         for bindings in self.shortcuts.values_mut() {
-            bindings.retain(|b| !b.trim().is_empty());
-            bindings.truncate(MAX_BINDINGS_PER_ACTION);
+            let mut clean = Vec::new();
+            for b in bindings.drain(..) {
+                let canonical = crate::shortcuts::canonicalize_binding(&b);
+                if !canonical.is_empty() && !clean.contains(&canonical) {
+                    clean.push(canonical);
+                }
+                if clean.len() >= MAX_BINDINGS_PER_ACTION {
+                    break;
+                }
+            }
+            *bindings = clean;
         }
     }
 
