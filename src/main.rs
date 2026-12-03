@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod edit;
+mod settings;
+mod settings_ui;
+mod shortcuts;
 mod single;
 mod store;
 mod tasks;
@@ -15,48 +18,21 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{
-    Editor, EditorState, Input, InputEvent, InputState, Position, Redo, RopeExt,
+    Editor, EditorState, Input, InputEvent, InputState, Position, RopeExt,
 };
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::text::{TextView, TextViewState};
-use gpui_kit::component::{ActiveTheme, Icon, Selectable, Sizable, Theme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, Selectable, Sizable, Theme, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use edit::Edit;
+use settings::{Settings, ThemePreference};
+use settings_ui::{SettingsTab, ShortcutRecorder};
+use shortcuts::*;
 use store::{Note, SearchHit, Store};
 use tasks::NoteTask;
 use updater::{CheckOutcome, UpdateInfo};
-
-actions!(
-    notes,
-    [
-        QuickOpen,
-        NewNote,
-        NewFolder,
-        ImportFiles,
-        TogglePreview,
-        GoToLine,
-        SaveNow,
-        CloseNote,
-        ToggleSidebar,
-        ToggleList,
-        ToggleZen,
-        ToggleFullscreen,
-        OverlayUp,
-        OverlayDown,
-        OverlayClose,
-        MoveLinesUp,
-        MoveLinesDown,
-        CopyLinesUp,
-        CopyLinesDown,
-        DeleteLines,
-        SelectLines,
-        InsertLineBelow,
-        InsertLineAbove,
-        SelectNext,
-    ]
-);
 
 // Folder icons and the like that the default icon set does not embed.
 gpui_kit::assets::icon_assets!(
@@ -85,8 +61,13 @@ impl AssetSource for AppAssets {
 }
 
 const OVERLAY_ROWS: usize = 12;
-/// Key context of the note editor, so line commands only apply there.
-const EDITOR_KEYS: &str = "NoteEditor > Input";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Workspace {
+    Notes,
+    Tasks,
+    Settings,
+}
 
 #[derive(Clone, PartialEq)]
 enum Filter {
@@ -221,9 +202,17 @@ enum UpdateState {
     Error(String),
 }
 
-struct NotesApp {
+pub(crate) struct NotesApp {
     store: Store,
-    notes_arg: Option<PathBuf>,
+    pub(crate) notes_arg: Option<PathBuf>,
+    pub(crate) settings: Settings,
+    pub(crate) settings_path: Option<PathBuf>,
+    keymap: KeymapTracker,
+    pub(crate) settings_tab: SettingsTab,
+    pub(crate) shortcut_filter: Entity<InputState>,
+    pub(crate) recorder: Option<ShortcutRecorder>,
+    pub(crate) recorder_focus: FocusHandle,
+
     update_state: UpdateState,
     update_task: Option<Task<()>>,
     filter: Filter,
@@ -235,13 +224,13 @@ struct NotesApp {
     save_task: Option<Task<()>>,
     status: SharedString,
 
-    show_sidebar: bool,
-    show_list: bool,
+    pub(crate) show_sidebar: bool,
+    pub(crate) show_list: bool,
     /// Only the text: hides both panels and the note header.
     zen: bool,
     /// Show the rendered Markdown instead of the editor.
     preview: Option<Preview>,
-    tasks_visible: bool,
+    workspace: Workspace,
     return_to_tasks: Option<TaskSelection>,
     tasks_completed: bool,
     task_selection: Option<usize>,
@@ -253,6 +242,7 @@ struct NotesApp {
     search: Entity<InputState>,
     title: Entity<InputState>,
     editor: Entity<EditorState>,
+    editor_sub: Subscription,
 
     overlay: Overlay,
     overlay_input: Entity<InputState>,
@@ -270,30 +260,84 @@ struct NotesApp {
 }
 
 impl NotesApp {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         store: Store,
         notes_arg: Option<PathBuf>,
+        settings: Settings,
+        settings_path: Option<PathBuf>,
+        settings_warning: Option<String>,
+        keymap: KeymapTracker,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter this list…"));
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
-        let editor =
-            cx.new(|cx| EditorState::new(window, cx).soft_wrap(true).line_number(true));
+        let soft_wrap = settings.editor.soft_wrap;
+        let line_numbers = settings.editor.line_numbers;
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .soft_wrap(soft_wrap)
+                .line_number(line_numbers)
+        });
         let overlay_input = cx.new(|cx| InputState::new(window, cx));
+        let shortcut_filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter shortcuts by action or key…")
+        });
 
+        let editor_sub = cx.subscribe_in(&editor, window, Self::on_editor_event);
+        let weak_app = cx.weak_entity();
+        let keystroke_sub = cx.intercept_keystrokes(move |event, window, cx| {
+            let intercepted = weak_app
+                .update(cx, |this, cx| {
+                    if this.workspace == Workspace::Settings
+                        && this.overlay == Overlay::None
+                        && this.recorder.is_some()
+                        && this.recorder_focus.is_focused(window)
+                    {
+                        this.handle_recorder_keystroke(&event.keystroke, cx);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if intercepted {
+                cx.stop_propagation();
+            }
+        });
         let subs = vec![
+            keystroke_sub,
             cx.subscribe_in(&search, window, Self::on_search_event),
             cx.subscribe_in(&title, window, Self::on_title_event),
-            cx.subscribe_in(&editor, window, Self::on_editor_event),
             cx.subscribe_in(&overlay_input, window, Self::on_overlay_event),
+            cx.subscribe_in(&shortcut_filter, window, |this, _, ev, _, cx| {
+                if matches!(ev, InputEvent::Focus | InputEvent::Change) {
+                    this.recorder = None;
+                    cx.notify();
+                }
+            }),
             cx.observe_window_activation(window, Self::on_activation),
         ];
+
+        let (show_sidebar, show_list) = if settings.general.restore_panel_state {
+            (settings.general.show_sidebar, settings.general.show_list)
+        } else {
+            (true, true)
+        };
+        let check_updates = settings.general.check_updates_on_startup;
 
         let mut this = Self {
             store,
             notes_arg,
+            settings,
+            settings_path,
+            keymap,
+            settings_tab: SettingsTab::General,
+            shortcut_filter,
+            recorder: None,
+            recorder_focus: cx.focus_handle(),
             update_state: UpdateState::Idle,
             update_task: None,
             filter: Filter::All,
@@ -303,12 +347,12 @@ impl NotesApp {
             current: None,
             dirty: false,
             save_task: None,
-            status: SharedString::default(),
-            show_sidebar: true,
-            show_list: true,
+            status: settings_warning.map(Into::into).unwrap_or_default(),
+            show_sidebar,
+            show_list,
             zen: false,
             preview: None,
-            tasks_visible: false,
+            workspace: Workspace::Notes,
             return_to_tasks: None,
             tasks_completed: false,
             task_selection: None,
@@ -319,6 +363,7 @@ impl NotesApp {
             search,
             title,
             editor,
+            editor_sub,
             overlay: Overlay::None,
             overlay_input,
             overlay_items: Vec::new(),
@@ -331,8 +376,142 @@ impl NotesApp {
         };
         this.refresh(cx);
         this.search.update(cx, |s, cx| s.focus(window, cx));
-        this.check_for_updates(false, cx);
+        if check_updates {
+            this.check_for_updates(false, cx);
+        }
         this
+    }
+
+    pub(crate) fn tooltip(&self, label: &str, action_id: &str) -> String {
+        shortcuts::tooltip_with_shortcut(&self.settings, label, action_id)
+    }
+
+    pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.settings_path.as_deref() else {
+            return;
+        };
+        if let Err(err) = settings::save_to(path, &self.settings) {
+            self.fail("Could not save settings", err, cx);
+        } else {
+            self.status = SharedString::default();
+        }
+    }
+
+    pub(crate) fn persist_panel_state(&mut self, cx: &mut Context<Self>) {
+        if self.settings.general.restore_panel_state {
+            self.settings.general.show_sidebar = self.show_sidebar;
+            self.settings.general.show_list = self.show_list;
+            self.save_settings(cx);
+        }
+    }
+
+    pub(crate) fn apply_theme(&self, window: &mut Window, cx: &mut App) {
+        apply_theme_preference(self.settings.appearance.theme, window, cx);
+    }
+
+    pub(crate) fn apply_editor_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).value().to_string();
+        let selection = self.editor.read(cx).selected_range();
+        let soft_wrap = self.settings.editor.soft_wrap;
+        let line_numbers = self.settings.editor.line_numbers;
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .soft_wrap(soft_wrap)
+                .line_number(line_numbers)
+        });
+        editor.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.set_selected_range(selection, cx);
+        });
+        self.editor_sub = cx.subscribe_in(&editor, window, Self::on_editor_event);
+        self.editor = editor;
+    }
+
+    pub(crate) fn apply_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.keymap.apply(&self.settings, cx);
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace == Workspace::Settings {
+            self.close_settings(window, cx);
+            return;
+        }
+        if !self.flush_save(cx) {
+            return;
+        }
+        self.overlay = Overlay::None;
+        self.recorder = None;
+        self.zen = false;
+        self.workspace = Workspace::Settings;
+        cx.notify();
+    }
+
+    pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recorder = None;
+        self.workspace = Workspace::Notes;
+        if self.current.is_some() && self.preview.is_none() {
+            self.focus_editor(window, cx);
+        } else {
+            self.search.update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn choose_notes_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose notes folder".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(dir) = paths.into_iter().next() else { return };
+            this.update_in(cx, |this, window, cx| {
+                this.switch_notes_folder(Some(dir), window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn switch_notes_folder(
+        &mut self,
+        new_dir: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.flush_save(cx) {
+            return;
+        }
+        let target = new_dir
+            .clone()
+            .unwrap_or_else(settings::default_notes_dir);
+        let new_store = match Store::open(target.clone()) {
+            Ok(store) => store,
+            Err(err) => {
+                self.fail("Could not open folder", err, cx);
+                return;
+            }
+        };
+        self.settings.general.notes_dir = new_dir;
+        self.save_settings(cx);
+        if self.notes_arg.is_some() {
+            self.status = "Saved default folder (active session uses command-line folder)".into();
+            cx.notify();
+            return;
+        }
+        self.store = new_store;
+        self.current = None;
+        self.preview = None;
+        self.dirty = false;
+        self.filter = Filter::All;
+        self.return_to_tasks = None;
+        self.task_selection = None;
+        self.departing_tasks.clear();
+        self.editor.update(cx, |s, cx| s.set_value("", window, cx));
+        window.set_window_title(&format!("Notes — {}", self.store.root.display()));
+        self.refresh(cx);
     }
 
     fn check_for_updates(&mut self, user_initiated: bool, cx: &mut Context<Self>) {
@@ -435,7 +614,8 @@ impl NotesApp {
     }
 
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
-        self.tasks_visible = false;
+        self.workspace = Workspace::Notes;
+        self.recorder = None;
         self.return_to_tasks = None;
         self.filter = filter;
         self.refresh(cx);
@@ -456,7 +636,8 @@ impl NotesApp {
         if !self.flush_save(cx) {
             return;
         }
-        self.tasks_visible = false;
+        self.workspace = Workspace::Notes;
+        self.recorder = None;
         self.return_to_tasks = None;
         if self.current.as_ref() == Some(&path) {
             cx.notify();
@@ -533,10 +714,9 @@ impl NotesApp {
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
+        let delay = Duration::from_millis(self.settings.editor.autosave_delay_ms);
         self.save_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(600))
-                .await;
+            cx.background_executor().timer(delay).await;
             this.update(cx, |this, cx| this.flush_save(cx)).ok();
         }));
     }
@@ -829,7 +1009,7 @@ impl NotesApp {
     }
 
     fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tasks_visible || !self.current.as_deref().is_some_and(is_markdown) {
+        if self.workspace != Workspace::Notes || !self.current.as_deref().is_some_and(is_markdown) {
             return;
         }
         if !self.flush_save(cx) {
@@ -891,6 +1071,7 @@ impl NotesApp {
         if overlay == Overlay::GoToLine && self.current.is_none() {
             return;
         }
+        self.recorder = None;
         self.overlay = overlay;
         let placeholder = match overlay {
             Overlay::NewFolder => "New folder name  (use / for subfolders)",
@@ -947,11 +1128,11 @@ impl NotesApp {
             return;
         }
         self.overlay = Overlay::None;
-        if self.tasks_visible {
+        if self.workspace == Workspace::Tasks {
             self.focus_tasks(window, cx);
-        } else if self.current.is_some() {
+        } else if self.workspace == Workspace::Notes && self.current.is_some() {
             self.focus_editor(window, cx);
-        } else {
+        } else if self.workspace == Workspace::Notes {
             self.search.update(cx, |s, cx| s.focus(window, cx));
         }
         cx.notify();
@@ -1170,12 +1351,14 @@ impl NotesApp {
                     })
                 });
             self.task_selection = selected;
-        } else if !self.tasks_visible {
+        } else if self.workspace != Workspace::Tasks {
             self.tasks_completed = false;
             self.task_selection = None;
             self.tasks_scroll = ScrollHandle::new();
         }
-        self.tasks_visible = true;
+        self.recorder = None;
+        self.workspace = Workspace::Tasks;
+        self.zen = false;
         self.focus_tasks(window, cx);
         if self.task_selection != previous_selection {
             self.reveal_task_selection();
@@ -1430,7 +1613,9 @@ impl NotesApp {
                             let count = this.task_rows().len();
                             this.task_selection = count.checked_sub(1).map(|last|
                                 (selected - usize::from(selected > row)).min(last));
-                            if this.tasks_visible && this.tasks_focus.is_focused(window) {
+                            if this.workspace == Workspace::Tasks
+                                && this.tasks_focus.is_focused(window)
+                            {
                                 this.focus_tasks(window, cx);
                                 this.reveal_task_selection();
                             }
@@ -1544,7 +1729,7 @@ impl NotesApp {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = cx.theme();
-        let selected = !self.tasks_visible && self.filter == filter;
+        let selected = self.workspace == Workspace::Notes && self.filter == filter;
         let (hover, active, muted) = (theme.list_hover, theme.list_active, theme.muted_foreground);
         h_flex()
             .id(id)
@@ -1611,7 +1796,7 @@ impl NotesApp {
                 .px_3()
                 .gap_2()
                 .cursor_pointer()
-                .when(self.tasks_visible, |el| el.bg(cx.theme().list_active))
+                .when(self.workspace == Workspace::Tasks, |el| el.bg(cx.theme().list_active))
                 .hover(|el| el.bg(cx.theme().list_hover))
                 .child(Icon::new(IconName::Check).small().text_color(muted))
                 .child(div().flex_1().child("Tasks"))
@@ -1663,14 +1848,14 @@ impl NotesApp {
                             .small()
                             .primary()
                             .icon(IconName::FilePlus)
-                            .tooltip("New note (Ctrl+N)")
+                            .tooltip(self.tooltip("New note", "new_note"))
                             .on_click(cx.listener(|this, _, window, cx| this.new_note(window, cx))),
                     )
                     .child(
                         Button::new("new-folder")
                             .small()
                             .icon(IconName::FolderPlus)
-                            .tooltip("New folder (Ctrl+Shift+N)")
+                            .tooltip(self.tooltip("New folder", "new_folder"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.show_overlay(Overlay::NewFolder, window, cx)
                             })),
@@ -1679,9 +1864,10 @@ impl NotesApp {
                         Button::new("import")
                             .small()
                             .icon(IconName::Import)
-                            .tooltip(
-                                "Import .md / .txt files (Ctrl+O) — copies them into this folder",
-                            )
+                            .tooltip(format!(
+                                "{} — copies them into this folder",
+                                self.tooltip("Import .md / .txt files", "import_files")
+                            ))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let folder = this.current_folder();
                                 this.import_dialog(folder, window, cx)
@@ -1691,7 +1877,7 @@ impl NotesApp {
                         Button::new("find")
                             .small()
                             .icon(IconName::Search)
-                            .tooltip("Find a note by title or text (Ctrl+P)")
+                            .tooltip(self.tooltip("Find a note by title or text", "quick_open"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.show_overlay(Overlay::Switcher, window, cx)
                             })),
@@ -1796,6 +1982,14 @@ impl NotesApp {
                 .into_any_element(),
         };
 
+        let settings_btn = Button::new("open-settings")
+            .small()
+            .ghost()
+            .selected(self.workspace == Workspace::Settings)
+            .icon(IconName::Settings)
+            .tooltip(self.tooltip("Settings", "open_settings"))
+            .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)));
+
         div()
             .w_full()
             .flex_shrink_0()
@@ -1803,10 +1997,17 @@ impl NotesApp {
             .border_color(border)
             .px_2()
             .py_1()
-            .child(body)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .child(div().flex_1().min_w_0().child(body))
+                    .child(settings_btn),
+            )
     }
 
-    fn render_status(&self, cx: &App) -> Option<Div> {
+    pub(crate) fn render_status(&self, cx: &App) -> Option<Div> {
         (!self.status.is_empty()).then(|| {
             div()
                 .px_3()
@@ -2158,9 +2359,10 @@ impl NotesApp {
                             .ghost()
                             .icon(IconName::PanelLeft)
                             .selected(self.show_sidebar)
-                            .tooltip("Folders panel (Ctrl+B)")
+                            .tooltip(self.tooltip("Folders panel", "toggle_sidebar"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_sidebar = !this.show_sidebar;
+                                this.persist_panel_state(cx);
                                 cx.notify();
                             })),
                     )
@@ -2170,7 +2372,7 @@ impl NotesApp {
                             .ghost()
                             .label("Back to Notes")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.tasks_visible = false;
+                                this.workspace = Workspace::Notes;
                                 if this.current.is_some() && this.preview.is_none() {
                                     this.focus_editor(window, cx);
                                 } else {
@@ -2337,9 +2539,10 @@ impl NotesApp {
                     .ghost()
                     .selected(self.show_sidebar)
                     .icon(IconName::PanelLeft)
-                    .tooltip("Folders panel (Ctrl+B)")
+                    .tooltip(self.tooltip("Folders panel", "toggle_sidebar"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_sidebar = !this.show_sidebar;
+                        this.persist_panel_state(cx);
                         cx.notify();
                     })),
             )
@@ -2349,9 +2552,10 @@ impl NotesApp {
                     .ghost()
                     .selected(self.show_list)
                     .icon(IconName::FileText)
-                    .tooltip("Note list (Ctrl+Alt+B)")
+                    .tooltip(self.tooltip("Note list", "toggle_list"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_list = !this.show_list;
+                        this.persist_panel_state(cx);
                         cx.notify();
                     })),
             )
@@ -2386,7 +2590,7 @@ impl NotesApp {
                         .ghost()
                         .selected(self.preview.is_some())
                         .icon(if self.preview.is_some() { IconName::EyeOff } else { IconName::Eye })
-                        .tooltip("Markdown preview (Ctrl+Shift+V)")
+                        .tooltip(self.tooltip("Markdown preview", "toggle_preview"))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.toggle_preview(window, cx)),
                         ),
@@ -2435,13 +2639,13 @@ impl NotesApp {
                     .small()
                     .ghost()
                     .icon(IconName::Maximize)
-                    .tooltip("Zen mode (Ctrl+K Z)")
+                    .tooltip(self.tooltip("Zen mode", "toggle_zen"))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_zen(window, cx))),
             )
     }
 
     fn toggle_zen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tasks_visible {
+        if self.workspace != Workspace::Notes {
             return;
         }
         self.zen = !self.zen;
@@ -2472,7 +2676,7 @@ impl NotesApp {
                             .xsmall()
                             .ghost()
                             .icon(IconName::Minimize)
-                            .tooltip("Exit zen (Ctrl+K Z)")
+                            .tooltip(self.tooltip("Exit zen", "toggle_zen"))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.toggle_zen(window, cx)),
                             ),
@@ -2480,6 +2684,10 @@ impl NotesApp {
                 )
             });
         let Some(note) = note else {
+            let empty_hint = match shortcuts::primary_hint(&self.settings, "new_note") {
+                Some(key) => format!("Select a note, or press {key} to create one."),
+                None => "Select a note, or create a new one from the sidebar.".to_string(),
+            };
             return column.child(
                 v_flex()
                     .flex_1()
@@ -2488,7 +2696,7 @@ impl NotesApp {
                     .gap_3()
                     .text_color(muted)
                     .child(Icon::new(IconName::FileText).size(px(56.)).text_color(muted))
-                    .child("Select a note, or press Ctrl+N to create one."),
+                    .child(empty_hint),
             );
         };
         let info = h_flex()
@@ -2540,7 +2748,7 @@ impl NotesApp {
                                 };
                                 app.update(cx, |this, cx| {
                                     if this.preview.is_some()
-                                        && !this.tasks_visible
+                                        && this.workspace == Workspace::Notes
                                         && this.current.as_ref() == Some(&target.path)
                                     {
                                         this.toggle_task(target, event.checked(), window, cx);
@@ -2584,7 +2792,12 @@ impl NotesApp {
                 .flex_1()
                 .min_h_0()
                 .when(!self.zen, |el| el.p_2())
-                .child(Editor::new(&self.editor).h_full().bordered(!self.zen))
+                .child(
+                    Editor::new(&self.editor)
+                        .h_full()
+                        .bordered(!self.zen)
+                        .text_size(px(self.settings.editor.font_size as f32)),
+                )
                 .into_any_element()
         };
         column
@@ -2679,6 +2892,12 @@ impl Render for NotesApp {
             .bg(bg)
             .text_color(fg)
             .text_sm()
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenTasks, window, cx| {
+                this.show_tasks(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &QuickOpen, window, cx| {
                 this.show_overlay(Overlay::Switcher, window, cx)
             }))
@@ -2708,11 +2927,13 @@ impl Render for NotesApp {
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.show_sidebar = !this.show_sidebar || this.zen;
                 this.zen = false;
+                this.persist_panel_state(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleList, _, cx| {
                 this.show_list = !this.show_list || this.zen;
                 this.zen = false;
+                this.persist_panel_state(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleZen, window, cx| this.toggle_zen(window, cx)))
@@ -2720,11 +2941,19 @@ impl Render for NotesApp {
             .when(self.show_sidebar && !self.zen, |el| {
                 el.child(self.render_sidebar(cx))
             })
-            .when(self.show_list && !self.zen && !self.tasks_visible, |el| {
-                el.child(self.render_list(cx))
+            .when(
+                self.show_list && !self.zen && self.workspace == Workspace::Notes,
+                |el| el.child(self.render_list(cx)),
+            )
+            .when(self.workspace == Workspace::Tasks, |el| {
+                el.child(self.render_tasks(cx))
             })
-            .when(self.tasks_visible, |el| el.child(self.render_tasks(cx)))
-            .when(!self.tasks_visible, |el| el.child(self.render_editor(cx)))
+            .when(self.workspace == Workspace::Settings, |el| {
+                el.child(self.render_settings(cx))
+            })
+            .when(self.workspace == Workspace::Notes, |el| {
+                el.child(self.render_editor(cx))
+            })
             .when(self.overlay != Overlay::None, |el| el.child(self.render_overlay(cx)))
     }
 }
@@ -2759,12 +2988,12 @@ fn rebase_folder(path: &str, old: &str, new: &str) -> Option<String> {
     rest.starts_with('/').then(|| format!("{new}{rest}"))
 }
 
-fn notes_root(arg: Option<&Path>) -> PathBuf {
-    if let Some(dir) = arg {
-        return dir.to_path_buf();
+fn apply_theme_preference(pref: ThemePreference, window: &mut Window, cx: &mut App) {
+    match pref {
+        ThemePreference::System => Theme::sync_system_appearance(Some(window), cx),
+        ThemePreference::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+        ThemePreference::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
     }
-    let home = std::env::var_os("USERPROFILE").unwrap_or_default();
-    PathBuf::from(home).join("Documents").join("Notes")
 }
 
 fn main() {
@@ -2774,7 +3003,8 @@ fn main() {
     }
     updater::cleanup_after_update();
 
-    let root = notes_root(cli.notes_dir.as_deref());
+    let loaded = settings::load();
+    let root = loaded.settings.effective_notes_dir(cli.notes_dir.as_deref());
     let notes_arg = cli.notes_dir;
     let title = format!("Notes — {}", root.display());
     // Launching again (shortcut key, Start menu) shows the open window.
@@ -2784,41 +3014,17 @@ fn main() {
     let store = Store::open(root.clone())
         .unwrap_or_else(|e| panic!("cannot open notes folder {}: {e}", root.display()));
 
+    let settings = loaded.settings;
+    let settings_path = loaded.path;
+    let settings_warning = loaded.warning;
+
     // The bundled icon set is needed by the editor's find/replace panel.
     let app = gpui_kit::application().with_assets(AppAssets);
     app.run(move |cx| {
         gpui_kit::init(cx);
-        cx.bind_keys([
-            // App-wide, as in VS Code.
-            KeyBinding::new("ctrl-p", QuickOpen, None),
-            KeyBinding::new("ctrl-n", NewNote, None),
-            KeyBinding::new("ctrl-shift-n", NewFolder, None),
-            KeyBinding::new("ctrl-shift-f", QuickOpen, None),
-            KeyBinding::new("ctrl-o", ImportFiles, None),
-            KeyBinding::new("ctrl-shift-v", TogglePreview, None),
-            KeyBinding::new("ctrl-g", GoToLine, None),
-            KeyBinding::new("ctrl-s", SaveNow, None),
-            KeyBinding::new("ctrl-w", CloseNote, None),
-            KeyBinding::new("ctrl-b", ToggleSidebar, None),
-            KeyBinding::new("ctrl-alt-b", ToggleList, None),
-            KeyBinding::new("ctrl-k z", ToggleZen, None),
-            KeyBinding::new("f11", ToggleFullscreen, None),
-            // Quick switcher.
-            KeyBinding::new("up", OverlayUp, Some("Overlay > Input")),
-            KeyBinding::new("down", OverlayDown, Some("Overlay > Input")),
-            KeyBinding::new("escape", OverlayClose, Some("Overlay > Input")),
-            // Editor line commands.
-            KeyBinding::new("alt-up", MoveLinesUp, Some(EDITOR_KEYS)),
-            KeyBinding::new("alt-down", MoveLinesDown, Some(EDITOR_KEYS)),
-            KeyBinding::new("shift-alt-up", CopyLinesUp, Some(EDITOR_KEYS)),
-            KeyBinding::new("shift-alt-down", CopyLinesDown, Some(EDITOR_KEYS)),
-            KeyBinding::new("ctrl-shift-k", DeleteLines, Some(EDITOR_KEYS)),
-            KeyBinding::new("ctrl-l", SelectLines, Some(EDITOR_KEYS)),
-            KeyBinding::new("ctrl-enter", InsertLineBelow, Some(EDITOR_KEYS)),
-            KeyBinding::new("ctrl-shift-enter", InsertLineAbove, Some(EDITOR_KEYS)),
-            KeyBinding::new("ctrl-d", SelectNext, Some(EDITOR_KEYS)),
-            KeyBinding::new("ctrl-shift-z", Redo, Some("Input")),
-        ]);
+        shortcuts::bind_fixed_keys(cx);
+        let mut keymap = KeymapTracker::default();
+        keymap.apply(&settings, cx);
 
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Maximized(Bounds::centered(
@@ -2832,9 +3038,21 @@ fn main() {
             }),
             ..Default::default()
         };
+        let theme_pref = settings.appearance.theme;
         gpui_kit::open_window(options, cx, |window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
-            cx.new(|cx| NotesApp::new(store, notes_arg, window, cx))
+            apply_theme_preference(theme_pref, window, cx);
+            cx.new(|cx| {
+                NotesApp::new(
+                    store,
+                    notes_arg,
+                    settings,
+                    settings_path,
+                    settings_warning,
+                    keymap,
+                    window,
+                    cx,
+                )
+            })
         })
         .expect("failed to open window");
         cx.on_window_closed(|cx, _| cx.quit()).detach();
