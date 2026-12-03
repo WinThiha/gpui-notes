@@ -100,7 +100,7 @@ impl Store {
     }
 
     fn sort(&mut self) {
-        self.notes.sort_by(|a, b| b.modified.cmp(&a.modified));
+        self.notes.sort_by_key(|a| std::cmp::Reverse(a.modified));
     }
 
     pub fn index_of(&self, path: &Path) -> Option<usize> {
@@ -142,10 +142,10 @@ impl Store {
                     continue;
                 }
             }
-            if let Some(tag) = tag {
-                if !note.tags.iter().any(|t| t == tag) {
-                    continue;
-                }
+            if let Some(tag) = tag
+                && !note.tags.iter().any(|t| t == tag)
+            {
+                continue;
             }
             let title = note.title.to_lowercase();
             if !terms
@@ -196,7 +196,7 @@ impl Store {
             .enumerate()
             .filter_map(|(i, n)| fuzzy_score(&query, &n.title.to_lowercase()).map(|s| (s, i)))
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
         scored.into_iter().map(|(_, i)| i).collect()
     }
 
@@ -956,8 +956,7 @@ fn sanitize(name: &str) -> String {
 fn extract_tags(content: &str) -> Vec<String> {
     let mut tags = Vec::new();
     let mut prev_is_space = true;
-    let mut chars = content.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
+    for (i, c) in content.char_indices() {
         if c == '#' && prev_is_space {
             let rest = &content[i + 1..];
             let end = rest

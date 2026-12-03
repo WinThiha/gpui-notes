@@ -12,7 +12,7 @@ You need Windows 10 or 11. Nothing else has to be installed first, and no admini
 2. Select **Add a Start menu shortcut (Ctrl+Alt+N)** if you want the shortcut and hotkey. Both are off by default on a fresh install.
 3. Choose **Install**, then **Finish** to launch Notes. You can also open `%LOCALAPPDATA%\Programs\Notes\notes.exe` directly.
 
-To update, close Notes and run the newer setup wizard. To uninstall, open Windows **Settings → Apps**, find **Notes**, and choose **Uninstall**. Your note files are kept.
+Notes checks for new releases on startup (and via **Check updates** at the bottom of the sidebar). When an update is available, click **Update** to download, verify its SHA-256 checksum, and restart automatically — or close Notes and run the newer setup wizard manually. To uninstall, open Windows **Settings → Apps**, find **Notes**, and choose **Uninstall**. Your note files are kept.
 
 For the portable version, download **notes.exe** from the same release and open it directly.
 
@@ -101,7 +101,7 @@ scoop install rustup-gnu mingw
 
 GPUI compiles its shaders into the executable with `fxc.exe` from the Windows SDK, so the app does not have to compile them at every start. `build.ps1` first builds `tools/fxc.rs`, a small stand-in that uses the compiler DLL shipped with Windows, so the SDK is not needed. With the SDK installed, a plain `cargo build --release` works too.
 
-Pushing a tag such as `v0.2.0` makes GitHub publish both `Notes-Setup.exe` and the standalone `notes.exe` (`.github/workflows/release.yml`).
+Merging Conventional Commit PRs to `main` lets Release Please maintain `CHANGELOG.md` and cut releases; `.github/workflows/release.yml` then builds and uploads `Notes-Setup.exe`, standalone `notes.exe`, and `SHA256SUMS.txt`.
 
 ## Layout
 
@@ -111,6 +111,7 @@ Pushing a tag such as `v0.2.0` makes GitHub publish both `Notes-Setup.exe` and t
 | `src/store.rs` | Reading and writing notes, search, tags, fuzzy title match |
 | `src/edit.rs` | Line commands for the editor |
 | `src/single.rs` | Brings the open window forward when the app is started again |
+| `src/updater.rs` | Checks GitHub Releases, verifies SHA-256, and applies silent/portable updates |
 | `assets/`, `build.rs` | The icon and the build script that embeds it (`python assets/make_icon.py assets` redraws it; needs Pillow) |
 | `install.ps1` | Downloads or builds the app, adds the Start menu shortcut and shortcut key |
 | `build.ps1`, `tools/fxc.rs` | Release build, and the shader compiler stand-in it uses |

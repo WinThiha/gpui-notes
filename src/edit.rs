@@ -115,12 +115,12 @@ pub fn make_task(text: &str, sel: Range<usize>) -> Option<Edit> {
     let mut start = selected.start;
     for line in text[selected.clone()].split('\n') {
         let mut next = start + line.len() + 1;
-        if !line.trim().is_empty() {
-            if let Some(edit) = make_line_task(&updated, start) {
-                next = next - edit.range.len() + edit.text.len();
-                end = end - edit.range.len() + edit.text.len();
-                updated.replace_range(edit.range, &edit.text);
-            }
+        if !line.trim().is_empty()
+            && let Some(edit) = make_line_task(&updated, start)
+        {
+            next = next - edit.range.len() + edit.text.len();
+            end = end - edit.range.len() + edit.text.len();
+            updated.replace_range(edit.range, &edit.text);
         }
         start = next;
     }

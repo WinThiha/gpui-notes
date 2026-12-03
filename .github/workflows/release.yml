@@ -1,29 +1,62 @@
-# A version tag publishes the setup wizard and the standalone executable.
+# Automates versioning/changelogs via Release Please, then builds and uploads
+# Notes-Setup.exe, standalone notes.exe, and SHA256SUMS.txt on Windows.
 name: Release
 
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to rebuild assets for (leave empty to run Release Please)
+        required: false
+        type: string
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
-  release:
+  release-please:
+    if: github.event_name != 'workflow_dispatch' || inputs.tag == ''
+    uses: WinThiha/workflows/.github/workflows/release-please.yml@v1
+
+  release-windows:
+    needs: release-please
+    if: >-
+      always() && (
+        (needs.release-please.result == 'success' && needs.release-please.outputs.release_created == 'true') ||
+        (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+      )
+    name: Build & Upload Windows Release
     runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || inputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout release tag
+        uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-      - run: rustup update stable --no-self-update
-      - run: cargo build --release --locked
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
         env:
           # Link the C runtime in, so the exe runs on a PC without the
           # Visual C++ redistributable.
           RUSTFLAGS: -C target-feature=+crt-static
+
       - name: Package the Windows installer
         shell: pwsh
         run: |
+          $version = $env:RELEASE_TAG.TrimStart('v')
           $download = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
           Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $download
           if ((Get-FileHash $download).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') {
@@ -33,13 +66,36 @@ jobs:
           $install = Start-Process $download -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /PORTABLE=1 /CURRENTUSER `"/DIR=$dir`"" -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "Inno Setup installation failed ($($install.ExitCode))." }
           $compiler = Join-Path $dir 'ISCC.exe'
-          & $compiler "/DAppVersion=$($env:GITHUB_REF_NAME.Substring(1))" packaging/notes.iss
-      - run: |
-          $tagType = git cat-file -t "refs/tags/$env:GITHUB_REF_NAME"
-          if ($tagType -eq 'tag') {
-            gh release create $env:GITHUB_REF_NAME target/release/Notes-Setup.exe target/release/notes.exe --notes-from-tag
-          } else {
-            gh release create $env:GITHUB_REF_NAME target/release/Notes-Setup.exe target/release/notes.exe --generate-notes
+          & $compiler "/DAppVersion=$version" packaging/notes.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed ($LASTEXITCODE)." }
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $files = @('Notes-Setup.exe', 'notes.exe')
+          $lines = foreach ($name in $files) {
+            $hash = (Get-FileHash (Join-Path 'target\release' $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
           }
+          [System.IO.File]::WriteAllLines(
+            (Join-Path (Get-Location) 'target\release\SHA256SUMS.txt'),
+            $lines,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+      - name: Upload assets to GitHub Release
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = @(
+            'target/release/Notes-Setup.exe',
+            'target/release/notes.exe',
+            'target/release/SHA256SUMS.txt'
+          )
+          gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:RELEASE_TAG @assets --clobber
+          } else {
+            gh release create $env:RELEASE_TAG @assets --generate-notes
+          }

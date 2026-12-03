@@ -4,6 +4,7 @@ mod edit;
 mod single;
 mod store;
 mod tasks;
+mod updater;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -25,6 +26,7 @@ use gpui_kit::*;
 use edit::Edit;
 use store::{Note, SearchHit, Store};
 use tasks::NoteTask;
+use updater::{CheckOutcome, UpdateInfo};
 
 actions!(
     notes,
@@ -209,8 +211,21 @@ impl Render for DragPreview {
     }
 }
 
+#[derive(Clone, Debug)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(UpdateInfo),
+    Installing(String),
+    Error(String),
+}
+
 struct NotesApp {
     store: Store,
+    notes_arg: Option<PathBuf>,
+    update_state: UpdateState,
+    update_task: Option<Task<()>>,
     filter: Filter,
     folders: Vec<String>,
     tags: Vec<(String, usize)>,
@@ -255,7 +270,12 @@ struct NotesApp {
 }
 
 impl NotesApp {
-    fn new(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        store: Store,
+        notes_arg: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter this list…"));
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
@@ -273,6 +293,9 @@ impl NotesApp {
 
         let mut this = Self {
             store,
+            notes_arg,
+            update_state: UpdateState::Idle,
+            update_task: None,
             filter: Filter::All,
             folders: Vec::new(),
             tags: Vec::new(),
@@ -308,17 +331,98 @@ impl NotesApp {
         };
         this.refresh(cx);
         this.search.update(cx, |s, cx| s.focus(window, cx));
+        this.check_for_updates(false, cx);
         this
+    }
+
+    fn check_for_updates(&mut self, user_initiated: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Installing(_)
+        ) {
+            return;
+        }
+        if user_initiated {
+            self.update_state = UpdateState::Checking;
+            cx.notify();
+        }
+        self.update_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { updater::check_for_update() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.update_state = match result {
+                    Ok(CheckOutcome::Available(info)) => UpdateState::Available(info),
+                    Ok(CheckOutcome::UpToDate) => {
+                        if user_initiated {
+                            UpdateState::UpToDate
+                        } else {
+                            UpdateState::Idle
+                        }
+                    }
+                    Err(err) => {
+                        if user_initiated {
+                            UpdateState::Error(err)
+                        } else {
+                            UpdateState::Idle
+                        }
+                    }
+                };
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn install_update(&mut self, info: UpdateInfo, cx: &mut Context<Self>) {
+        if matches!(self.update_state, UpdateState::Installing(_)) {
+            return;
+        }
+        if !self.flush_save(cx) {
+            return;
+        }
+        self.update_state = UpdateState::Installing(info.version.clone());
+        cx.notify();
+        let notes_arg = self.notes_arg.clone();
+        self.update_task = Some(cx.spawn(async move |this, cx| {
+            let download_info = info.clone();
+            let prepared = cx
+                .background_executor()
+                .spawn(async move { updater::download_and_prepare(&download_info) })
+                .await;
+            this.update(cx, |this, cx| match prepared {
+                Ok(prepared) => {
+                    if !this.flush_save(cx) {
+                        this.update_state = UpdateState::Available(info);
+                        cx.notify();
+                        return;
+                    }
+                    match updater::apply_and_relaunch(&prepared, notes_arg.as_deref()) {
+                        Ok(()) => cx.quit(),
+                        Err(err) => {
+                            this.update_state = UpdateState::Error(err);
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(err) => {
+                    this.update_state = UpdateState::Error(err);
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
     }
 
     /// Recompute everything derived from the store: sidebar and note list.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.folders = self.store.folders();
         self.tags = self.store.tags();
-        if let Filter::Folder(f) = &self.filter {
-            if !self.folders.contains(f) {
-                self.filter = Filter::All;
-            }
+        if let Filter::Folder(f) = &self.filter
+            && !self.folders.contains(f)
+        {
+            self.filter = Filter::All;
         }
         let query = self.search.read(cx).value().to_string();
         let (folder, tag) = match &self.filter {
@@ -614,10 +718,10 @@ impl NotesApp {
 
     /// A folder was renamed or moved: keep the open note and the filter on it.
     fn folder_moved(&mut self, old: &str, new: &str) {
-        if let Filter::Folder(f) = &self.filter {
-            if let Some(moved) = rebase_folder(f, old, new) {
-                self.filter = Filter::Folder(moved);
-            }
+        if let Filter::Folder(f) = &self.filter
+            && let Some(moved) = rebase_folder(f, old, new)
+        {
+            self.filter = Filter::Folder(moved);
         }
         let root = &self.store.root;
         let relative = self.current.as_ref().and_then(|p| p.strip_prefix(root.join(old)).ok());
@@ -995,7 +1099,7 @@ impl NotesApp {
             match self.store.index_of(&path) {
                 Some(i) => {
                     let content = self.store.notes[i].content.clone();
-                    if content != self.editor.read(cx).value().to_string() {
+                    if content != self.editor.read(cx).value() {
                         self.editor.update(cx, |s, cx| s.set_value(content, window, cx));
                         self.dirty = false;
                     }
@@ -1130,8 +1234,7 @@ impl NotesApp {
             return None;
         }
         if move_down {
-            for j in (index + 1)..rows.len() {
-                let (other_note, other_task) = rows[j];
+            for (j, &(other_note, other_task)) in rows.iter().enumerate().skip(index + 1) {
                 if other_note.path != note.path {
                     break;
                 }
@@ -1143,8 +1246,7 @@ impl NotesApp {
                 }
             }
         } else {
-            for j in (0..index).rev() {
-                let (other_note, other_task) = rows[j];
+            for (j, &(other_note, other_task)) in rows[..index].iter().enumerate().rev() {
                 if other_note.path != note.path {
                     break;
                 }
@@ -1430,6 +1532,7 @@ impl NotesApp {
             .item(Self::menu_item(app, folder, "Delete folder", IconName::Trash, Self::delete_folder_now))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn side_row(
         &self,
         id: impl Into<ElementId>,
@@ -1595,6 +1698,112 @@ impl NotesApp {
                     ),
             )
             .child(rows)
+            .child(self.render_update_footer(cx))
+    }
+
+    fn render_update_footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (border, muted, fg) = (theme.sidebar_border, theme.muted_foreground, theme.foreground);
+        let version = format!("v{}", updater::CURRENT_VERSION);
+
+        let body: AnyElement = match &self.update_state {
+            UpdateState::Idle => h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_xs().text_color(muted).child(version))
+                .child(
+                    Button::new("check-updates")
+                        .small()
+                        .ghost()
+                        .label("Check updates")
+                        .tooltip("Check GitHub Releases for a newer version")
+                        .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(true, cx))),
+                )
+                .into_any_element(),
+            UpdateState::Checking => h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_xs().text_color(muted).child(version))
+                .child(div().px_2().text_xs().text_color(muted).child("Checking…"))
+                .into_any_element(),
+            UpdateState::UpToDate => h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_xs().text_color(muted).child(version))
+                .child(
+                    Button::new("check-updates")
+                        .small()
+                        .ghost()
+                        .label("Up to date")
+                        .tooltip("Check again")
+                        .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(true, cx))),
+                )
+                .into_any_element(),
+            UpdateState::Available(info) => {
+                let info_for_click = info.clone();
+                let label = format!("Update to v{}", info.version);
+                v_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("install-update")
+                            .small()
+                            .primary()
+                            .w_full()
+                            .label(label)
+                            .tooltip("Download, verify SHA-256, and restart with the new version")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.install_update(info_for_click.clone(), cx)
+                            })),
+                    )
+                    .into_any_element()
+            }
+            UpdateState::Installing(new_version) => div()
+                .px_1()
+                .py_1()
+                .text_xs()
+                .text_color(muted)
+                .child(format!("Updating to v{new_version}…"))
+                .into_any_element(),
+            UpdateState::Error(err) => v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(fg)
+                        .truncate()
+                        .child(err.clone()),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_xs().text_color(muted).child(version))
+                        .child(
+                            Button::new("retry-updates")
+                                .small()
+                                .ghost()
+                                .label("Retry")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.check_for_updates(true, cx)
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        };
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(border)
+            .px_2()
+            .py_1()
+            .child(body)
     }
 
     fn render_status(&self, cx: &App) -> Option<Div> {
@@ -2550,16 +2759,23 @@ fn rebase_folder(path: &str, old: &str, new: &str) -> Option<String> {
     rest.starts_with('/').then(|| format!("{new}{rest}"))
 }
 
-fn notes_root() -> PathBuf {
-    if let Some(arg) = std::env::args_os().nth(1) {
-        return PathBuf::from(arg);
+fn notes_root(arg: Option<&Path>) -> PathBuf {
+    if let Some(dir) = arg {
+        return dir.to_path_buf();
     }
     let home = std::env::var_os("USERPROFILE").unwrap_or_default();
     PathBuf::from(home).join("Documents").join("Notes")
 }
 
 fn main() {
-    let root = notes_root();
+    let cli = updater::parse_cli_args(std::env::args_os());
+    if let Some(pid) = cli.wait_pid {
+        updater::wait_for_pid_exit(pid);
+    }
+    updater::cleanup_after_update();
+
+    let root = notes_root(cli.notes_dir.as_deref());
+    let notes_arg = cli.notes_dir;
     let title = format!("Notes — {}", root.display());
     // Launching again (shortcut key, Start menu) shows the open window.
     if single::focus_existing(&title) {
@@ -2618,7 +2834,7 @@ fn main() {
         };
         gpui_kit::open_window(options, cx, |window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
-            cx.new(|cx| NotesApp::new(store, window, cx))
+            cx.new(|cx| NotesApp::new(store, notes_arg, window, cx))
         })
         .expect("failed to open window");
         cx.on_window_closed(|cx, _| cx.quit()).detach();
