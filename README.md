@@ -57,7 +57,7 @@ To keep notes in a different folder, start the app with it: `notes.exe D:\MyNote
 1. In a Markdown or text note, select several lines and choose **Make tasks**. Each nonblank line becomes a checklist item. Existing checkboxes keep their state. With no selection, the command uses the current line. On a blank line, type the task after the new marker.
 2. Select **Tasks** below **All notes**. Its sidebar count shows how many tasks are open. The **Open** and **Completed** filters each show their own count.
 3. Choose **Done** to complete a task or **Add back** to reopen it. The button stays in place briefly while the row fades, so you can click again to reverse the change.
-4. Click the task text to open its source line. Choose **Back to Tasks** to return to the list. From the keyboard, use the arrow keys to select a task, **Space** to toggle it, and **Enter** to open its source.
+4. Click the task text to open its source line. Choose **Back to Tasks** to return to the list. From the keyboard, use the arrow keys to select a task, **Alt+Up/Down** (or the row **↑** / **↓** buttons) to reorder open tasks within the same checklist, **Space** to toggle it, and **Enter** to open its source.
 
 ## Shortcuts
 

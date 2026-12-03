@@ -282,6 +282,130 @@ impl Store {
         let mut raw = revision.to_vec();
         // A line break inside an open marker is also valid Markdown.
         raw.splice(open + 1..close, [if checked { b'x' } else { b' ' }]);
+        self.write_checked(i, path, revision, raw)
+    }
+
+    /// Swap two task items in the same checklist section, preserving surrounding
+    /// text and line endings. Returns the moved task's new marker start offset.
+    pub fn swap_tasks(
+        &mut self,
+        path: &Path,
+        revision: &[u8],
+        from_marker: Range<usize>,
+        to_marker: Range<usize>,
+    ) -> io::Result<usize> {
+        let (i, from_idx) = self.resolve_task(path, revision, from_marker.clone())?;
+        let to_idx = self.notes[i]
+            .tasks
+            .iter()
+            .position(|task| task.marker == to_marker)
+            .ok_or_else(stale_task)?;
+        if from_idx == to_idx {
+            return Ok(from_marker.start);
+        }
+        let from_task = &self.notes[i].tasks[from_idx];
+        let to_task = &self.notes[i].tasks[to_idx];
+        if from_task.list_id.is_none()
+            || from_task.list_id != to_task.list_id
+            || from_task.blockquote_depth != to_task.blockquote_depth
+        {
+            return Err(stale_task());
+        }
+        let blockquote_depth = from_task.blockquote_depth;
+        let (first, first_marker_end, second, second_marker_end, moving_down) =
+            if from_task.item.start < to_task.item.start {
+                (
+                    from_task.item.clone(),
+                    from_task.marker_end,
+                    to_task.item.clone(),
+                    to_task.marker_end,
+                    true,
+                )
+            } else {
+                (
+                    to_task.item.clone(),
+                    to_task.marker_end,
+                    from_task.item.clone(),
+                    from_task.marker_end,
+                    false,
+                )
+            };
+        if first.start >= first.end || second.start >= second.end || first.end > second.start {
+            return Err(stale_task());
+        }
+
+        let raw_a_start = original_offset(revision, first.start).ok_or_else(stale_task)?;
+        let raw_a_marker_end =
+            original_end_offset(revision, first_marker_end).ok_or_else(stale_task)?;
+        let raw_a_end = original_end_offset(revision, first.end).ok_or_else(stale_task)?;
+        let raw_b_start = original_offset(revision, second.start).ok_or_else(stale_task)?;
+        let raw_b_marker_end =
+            original_end_offset(revision, second_marker_end).ok_or_else(stale_task)?;
+        let raw_b_end = original_end_offset(revision, second.end).ok_or_else(stale_task)?;
+        if raw_a_start >= raw_a_marker_end
+            || raw_a_marker_end >= raw_a_end
+            || raw_b_start >= raw_b_marker_end
+            || raw_b_marker_end >= raw_b_end
+            || raw_a_end > raw_b_start
+            || raw_b_end > revision.len()
+        {
+            return Err(stale_task());
+        }
+
+        let slot_a = split_slot(revision, raw_a_start, raw_a_marker_end, raw_a_end);
+        let slot_b = split_slot(revision, raw_b_start, raw_b_marker_end, raw_b_end);
+        let new_slot1 = build_swapped_slot(&slot_a, &slot_b, blockquote_depth);
+        let new_slot2 = build_swapped_slot(&slot_b, &slot_a, blockquote_depth);
+
+        let new_slot1_norm_len = String::from_utf8_lossy(&new_slot1)
+            .replace("\r\n", "\n")
+            .len();
+        let slot2_start = first.start + new_slot1_norm_len + (second.start - first.end);
+        let moved_slot_start = if moving_down { slot2_start } else { first.start };
+
+        let mut raw = Vec::with_capacity(revision.len());
+        raw.extend_from_slice(&revision[..raw_a_start]);
+        raw.extend_from_slice(&new_slot1);
+        raw.extend_from_slice(&revision[raw_a_end..raw_b_start]);
+        raw.extend_from_slice(&new_slot2);
+        raw.extend_from_slice(&revision[raw_b_end..]);
+
+        let candidate = String::from_utf8_lossy(&raw).replace("\r\n", "\n");
+        let parsed = tasks::index(&candidate);
+        let slot1_task = parsed.iter().find(|task| task.item.start == first.start);
+        let slot2_task = parsed.iter().find(|task| task.item.start == slot2_start);
+        let preserved = parsed.len() == self.notes[i].tasks.len()
+            && matches!(
+                (slot1_task, slot2_task),
+                (Some(a), Some(b)) if a.list_id.is_some() && a.list_id == b.list_id
+            );
+        if !preserved {
+            return Err(io::Error::other(
+                "Could not reorder these tasks without changing the note's Markdown structure.",
+            ));
+        }
+
+        self.write_checked(i, path, revision, raw)?;
+        let new_marker_start = self
+            .index_of(path)
+            .and_then(|idx| {
+                self.notes[idx]
+                    .tasks
+                    .iter()
+                    .find(|task| task.item.start == moved_slot_start)
+                    .map(|task| task.marker.start)
+            })
+            .unwrap_or(moved_slot_start);
+        Ok(new_marker_start)
+    }
+
+    fn write_checked(
+        &mut self,
+        i: usize,
+        path: &Path,
+        revision: &[u8],
+        raw: Vec<u8>,
+    ) -> io::Result<()> {
         let destination = fs::canonicalize(path)?;
         let pending = stage_write(&destination, &raw)?;
         self.check_revision(i, revision)?;
@@ -513,6 +637,193 @@ fn original_offset(raw: &[u8], mut offset: usize) -> Option<usize> {
         }
     }
     None
+}
+
+// Like `original_offset`, but also maps an exclusive end offset at EOF.
+fn original_end_offset(raw: &[u8], mut offset: usize) -> Option<usize> {
+    let mut start = 0;
+    for chunk in raw.utf8_chunks() {
+        for line in chunk.valid().split_inclusive('\n') {
+            let len = line.len() - usize::from(line.ends_with("\r\n"));
+            if offset < len {
+                return Some(start + offset);
+            }
+            offset -= len;
+            start += line.len();
+        }
+        if !chunk.invalid().is_empty() {
+            if offset == 0 {
+                return Some(start);
+            }
+            offset = offset.checked_sub('\u{FFFD}'.len_utf8())?;
+            start += chunk.invalid().len();
+        }
+    }
+    (offset == 0).then_some(start)
+}
+
+fn line_start_before(bytes: &[u8], offset: usize) -> usize {
+    bytes[..offset]
+        .iter()
+        .rposition(|&b| matches!(b, b'\r' | b'\n'))
+        .map_or(0, |pos| pos + 1)
+}
+
+fn visual_col_from(mut col: usize, bytes: &[u8]) -> usize {
+    for &b in bytes {
+        if b == b'\t' {
+            col += 4 - (col % 4);
+        } else {
+            col += 1;
+        }
+    }
+    col
+}
+
+struct SlotParts<'a> {
+    bq_col: usize,
+    marker: &'a [u8],
+    post_ws: &'a [u8],
+    content: &'a [u8],
+    blank_first_line: bool,
+}
+
+fn split_slot<'a>(
+    revision: &'a [u8],
+    raw_start: usize,
+    raw_marker_end: usize,
+    raw_end: usize,
+) -> SlotParts<'a> {
+    let line_start = line_start_before(revision, raw_start);
+    let bq_col = visual_col_from(0, &revision[line_start..raw_start]);
+    let marker = &revision[raw_start..raw_marker_end];
+    let after_marker = &revision[raw_marker_end..raw_end];
+    let ws_len = after_marker
+        .iter()
+        .take_while(|&&b| matches!(b, b' ' | b'\t'))
+        .count();
+    let post_ws = &after_marker[..ws_len];
+    let content = &after_marker[ws_len..];
+    let blank_first_line = content.first().is_none_or(|b| matches!(b, b'\r' | b'\n'));
+    SlotParts {
+        bq_col,
+        marker,
+        post_ws,
+        content,
+        blank_first_line,
+    }
+}
+
+// Place `src`'s content into `dst`'s slot while keeping `dst`'s marker and
+// CommonMark §5.2 content column intact, adjusting continuation indentation
+// for any column difference between the two slots.
+fn build_swapped_slot(
+    dst: &SlotParts<'_>,
+    src: &SlotParts<'_>,
+    blockquote_depth: usize,
+) -> Vec<u8> {
+    let src_marker_end = visual_col_from(src.bq_col, src.marker);
+    let old_content_col = if src.blank_first_line {
+        src_marker_end + 1
+    } else {
+        visual_col_from(src_marker_end, src.post_ws)
+    };
+    let dst_marker_end = visual_col_from(dst.bq_col, dst.marker);
+    let (new_post_ws, new_content_col): (&[u8], usize) = if src.blank_first_line {
+        (b"", dst_marker_end + 1)
+    } else if dst.blank_first_line {
+        (b" ", dst_marker_end + 1)
+    } else {
+        (dst.post_ws, visual_col_from(dst_marker_end, dst.post_ws))
+    };
+
+    let old_inner = old_content_col.saturating_sub(src.bq_col) as isize;
+    let new_inner = new_content_col.saturating_sub(dst.bq_col) as isize;
+    let delta = new_inner - old_inner;
+
+    let mut slot = Vec::with_capacity(dst.marker.len() + new_post_ws.len() + src.content.len());
+    slot.extend_from_slice(dst.marker);
+    slot.extend_from_slice(new_post_ws);
+    slot.extend_from_slice(&adjust_continuation_indent(
+        src.content,
+        delta,
+        blockquote_depth,
+    ));
+    slot
+}
+
+fn first_line_end(bytes: &[u8]) -> Option<usize> {
+    let pos = bytes.iter().position(|&b| matches!(b, b'\r' | b'\n'))?;
+    if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
+        Some(pos + 2)
+    } else {
+        Some(pos + 1)
+    }
+}
+
+// Adjust continuation-line indentation when a list item moves to a slot with a
+// different CommonMark content column (measuring tabs from physical column 0).
+fn adjust_continuation_indent(content: &[u8], delta: isize, blockquote_depth: usize) -> Vec<u8> {
+    if delta == 0 {
+        return content.to_vec();
+    }
+    let Some(first_end) = first_line_end(content) else {
+        return content.to_vec();
+    };
+    let mut out = Vec::with_capacity(content.len());
+    out.extend_from_slice(&content[..first_end]);
+    let mut rest = &content[first_end..];
+    while !rest.is_empty() {
+        let line_end = first_line_end(rest).unwrap_or(rest.len());
+        let line = &rest[..line_end];
+        rest = &rest[line_end..];
+        let mut bq_end = 0;
+        let mut seen = 0;
+        for (idx, &b) in line.iter().enumerate() {
+            if seen == blockquote_depth {
+                break;
+            }
+            match b {
+                b' ' | b'\t' => {}
+                b'>' => {
+                    seen += 1;
+                    bq_end = idx + 1;
+                }
+                _ => break,
+            }
+        }
+        if seen > 0 && line.get(bq_end) == Some(&b' ') {
+            bq_end += 1;
+        }
+        out.extend_from_slice(&line[..bq_end]);
+        let tail = &line[bq_end..];
+        if tail
+            .iter()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            out.extend_from_slice(tail);
+            continue;
+        }
+        let ws_len = tail
+            .iter()
+            .take_while(|&&b| matches!(b, b' ' | b'\t'))
+            .count();
+        let ws = &tail[..ws_len];
+        if ws.contains(&b'\t') {
+            let bq_col = visual_col_from(0, &line[..bq_end]);
+            let cols = visual_col_from(bq_col, ws).saturating_sub(bq_col);
+            let new_cols = (cols as isize + delta).max(0) as usize;
+            out.resize(out.len() + new_cols, b' ');
+            out.extend_from_slice(&tail[ws_len..]);
+        } else if delta > 0 {
+            out.resize(out.len() + delta as usize, b' ');
+            out.extend_from_slice(tail);
+        } else {
+            let drop = ws_len.min((-delta) as usize);
+            out.extend_from_slice(&tail[drop..]);
+        }
+    }
+    out
 }
 
 fn stage_write(path: &Path, bytes: &[u8]) -> io::Result<tempfile::TempPath> {
