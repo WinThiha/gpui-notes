@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/WinThiha/gpui-notes/compare/v0.4.0...v0.5.0) (2026-12-03)
+
+
+### Features
+
+* add settings page and customizable shortcuts ([#7](https://github.com/WinThiha/gpui-notes/issues/7)) ([548a39b](https://github.com/WinThiha/gpui-notes/commit/548a39b496777bde1b521dd03e60a25822318bc1))
+
 ## [0.4.0](https://github.com/WinThiha/gpui-notes/compare/v0.3.2...v0.4.0) (2026-12-03)
 
 
