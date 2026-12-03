@@ -49,6 +49,7 @@ To keep notes in a different folder, start the app with it: `notes.exe D:\MyNote
 - **VS Code-style editor**: line numbers, find and replace, multiple cursors, line move/copy/delete.
 - **Autosave** about half a second after you stop typing. Windows line endings are kept.
 - **Hideable panels** and a Zen mode that shows only the text.
+- **Settings & custom shortcuts** (`Ctrl+,` or the gear icon at the bottom of the sidebar): configure the default notes folder, startup update check, panel persistence, theme (System / Light / Dark), editor soft wrap, line numbers, font size, autosave delay, and custom keyboard shortcuts (including 2-key chords like `Ctrl+K Z`) with conflict detection. Preferences are saved in `%APPDATA%\Notes\settings.json`.
 - **Safe delete**: deleted notes and folders move to a hidden `.trash` folder inside the notes folder.
 - **One window**: starting the app while it is already open on the same folder brings that window to the front.
 
@@ -63,6 +64,7 @@ To keep notes in a different folder, start the app with it: `notes.exe D:\MyNote
 
 | Keys | Action |
 |---|---|
+| Ctrl+, | Open settings |
 | Ctrl+P or Ctrl+Shift+F | Find a note by title or text |
 | Ctrl+O | Import `.md` / `.txt` files |
 | Ctrl+Shift+V | Markdown preview on or off |
@@ -107,7 +109,10 @@ Merging Conventional Commit PRs to `main` lets Release Please maintain `CHANGELO
 
 | File | Purpose |
 |---|---|
-| `src/main.rs` | Window, panels, key bindings |
+| `src/main.rs` | Window, panels, workspaces |
+| `src/settings.rs` | User preferences schema and `%APPDATA%\Notes\settings.json` persistence |
+| `src/settings_ui.rs` | Settings workspace UI and interactive shortcut recorder |
+| `src/shortcuts.rs` | Action registry, shortcut validation, conflict detection, and GPUI keybinding sync |
 | `src/store.rs` | Reading and writing notes, search, tags, fuzzy title match |
 | `src/edit.rs` | Line commands for the editor |
 | `src/single.rs` | Brings the open window forward when the app is started again |
