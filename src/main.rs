@@ -288,10 +288,14 @@ impl NotesApp {
 
         let editor_sub = cx.subscribe_in(&editor, window, Self::on_editor_event);
         let weak_app = cx.weak_entity();
-        let keystroke_sub = cx.intercept_keystrokes(move |event, _window, cx| {
+        let keystroke_sub = cx.intercept_keystrokes(move |event, window, cx| {
             let intercepted = weak_app
                 .update(cx, |this, cx| {
-                    if this.workspace == Workspace::Settings && this.recorder.is_some() {
+                    if this.workspace == Workspace::Settings
+                        && this.overlay == Overlay::None
+                        && this.recorder.is_some()
+                        && this.recorder_focus.is_focused(window)
+                    {
                         this.handle_recorder_keystroke(&event.keystroke, cx);
                         true
                     } else {
@@ -308,8 +312,9 @@ impl NotesApp {
             cx.subscribe_in(&search, window, Self::on_search_event),
             cx.subscribe_in(&title, window, Self::on_title_event),
             cx.subscribe_in(&overlay_input, window, Self::on_overlay_event),
-            cx.subscribe_in(&shortcut_filter, window, |_, _, ev, _, cx| {
-                if matches!(ev, InputEvent::Change) {
+            cx.subscribe_in(&shortcut_filter, window, |this, _, ev, _, cx| {
+                if matches!(ev, InputEvent::Focus | InputEvent::Change) {
+                    this.recorder = None;
                     cx.notify();
                 }
             }),
@@ -1066,6 +1071,7 @@ impl NotesApp {
         if overlay == Overlay::GoToLine && self.current.is_none() {
             return;
         }
+        self.recorder = None;
         self.overlay = overlay;
         let placeholder = match overlay {
             Overlay::NewFolder => "New folder name  (use / for subfolders)",
