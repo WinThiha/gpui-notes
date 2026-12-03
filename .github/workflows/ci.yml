@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
 
@@ -18,7 +19,37 @@ jobs:
     if: github.event_name == 'pull_request'
     uses: WinThiha/workflows/.github/workflows/pr-guard.yml@v1
 
+  changes:
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            FILES=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}")
+          elif [ "${{ github.event.before }}" = "0000000000000000000000000000000000000000" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            FILES=$(git diff --name-only "${{ github.event.before }}..${{ github.sha }}")
+          fi
+          echo "Changed files:"
+          echo "$FILES"
+          if echo "$FILES" | grep -Eq '^(src/|assets/|tools/|packaging/|\.cargo/|Cargo\.toml$|Cargo\.lock$|build\.rs$|\.github/workflows/ci\.yml$)'; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+          fi
+
   rust:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     uses: WinThiha/workflows/.github/workflows/ci-rust.yml@v1
     with:
       os-matrix: '["windows-latest"]'
