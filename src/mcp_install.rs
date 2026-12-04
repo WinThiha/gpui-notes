@@ -5,6 +5,7 @@ use std::{
 
 use serde_json::{Map, Value, json};
 use tempfile::NamedTempFile;
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value as TomlValue, value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Client {
@@ -199,9 +200,19 @@ pub fn is_installed_at(client: Client, path: &Path) -> bool {
                 Some(is_notes_mcp_command(cmd))
             })
             .unwrap_or(false),
-        Client::Codex => extract_toml_section_command(&raw, &["mcp_servers", "notes"])
-            .as_deref()
-            .map(is_notes_mcp_command)
+        Client::Codex => raw
+            .parse::<DocumentMut>()
+            .ok()
+            .and_then(|doc| {
+                let cmd = doc
+                    .get("mcp_servers")?
+                    .as_table_like()?
+                    .get("notes")?
+                    .as_table_like()?
+                    .get("command")?
+                    .as_str()?;
+                Some(is_notes_mcp_command(cmd))
+            })
             .unwrap_or(false),
     }
 }
@@ -291,251 +302,101 @@ fn uninstall_json_key(path: &Path, section: &str, key: &str) -> io::Result<bool>
 }
 
 fn install_codex_toml(path: &Path, command: &str, args: &[String]) -> io::Result<()> {
-    let existing = if path.exists() {
-        fs::read_to_string(path)?
-    } else {
-        String::new()
-    };
-    if has_toml_section(&existing, &["mcp_servers", "notes"]) {
-        let existing_cmd = extract_toml_section_command(&existing, &["mcp_servers", "notes"]);
-        if !existing_cmd
-            .as_deref()
-            .map(is_notes_mcp_command)
-            .unwrap_or(false)
-        {
-            let found = existing_cmd.as_deref().unwrap_or("<unknown>");
+    let mut doc = read_toml_document(path)?;
+    if !doc.contains_key("mcp_servers") {
+        let mut servers = Table::new();
+        servers.set_implicit(true);
+        doc.insert("mcp_servers", Item::Table(servers));
+    }
+    let mut arr = Array::new();
+    for arg in args {
+        arr.push(arg.as_str());
+    }
+    match doc.get_mut("mcp_servers") {
+        Some(Item::Table(table)) => {
+            if let Some(existing) = table.get("notes") {
+                ensure_owned_toml_entry(existing, path, "overwrite")?;
+            }
+            let mut notes = Table::new();
+            notes.insert("command", value(command));
+            notes.insert("args", value(arr));
+            table.insert("notes", Item::Table(notes));
+        }
+        Some(Item::Value(TomlValue::InlineTable(inline))) => {
+            if let Some(existing) = inline.get("notes") {
+                ensure_owned_toml_value(existing, path, "overwrite")?;
+            }
+            let mut notes = InlineTable::new();
+            notes.insert("command", TomlValue::from(command));
+            notes.insert("args", TomlValue::Array(arr));
+            inline.insert("notes", TomlValue::InlineTable(notes));
+        }
+        _ => {
             return Err(io::Error::other(format!(
-                "Refusing to overwrite existing [mcp_servers.notes] in {} because it belongs to another command ({found})",
+                "Expected 'mcp_servers' to be a TOML table in {}",
                 path.display()
             )));
         }
     }
-    let (cleaned, _) = remove_toml_section(&existing, &["mcp_servers", "notes"]);
-    let mut out = cleaned.trim_end().to_string();
-    if !out.is_empty() {
-        out.push_str("\n\n");
+
+    let mut rendered = doc.to_string();
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
     }
-    let command_toml = serde_json::to_string(command).map_err(io::Error::other)?;
-    let args_toml = args
-        .iter()
-        .map(|arg| serde_json::to_string(arg).map_err(io::Error::other))
-        .collect::<io::Result<Vec<_>>>()?
-        .join(", ");
-    out.push_str(&format!(
-        "[mcp_servers.notes]\ncommand = {command_toml}\nargs = [{args_toml}]\n"
-    ));
-    atomic_write(path, out.as_bytes())
+    atomic_write(path, rendered.as_bytes())
 }
 
 fn uninstall_codex_toml(path: &Path) -> io::Result<bool> {
-    let existing = fs::read_to_string(path)?;
-    if !has_toml_section(&existing, &["mcp_servers", "notes"]) {
+    let mut doc = read_toml_document(path)?;
+    let Some(servers) = doc.get_mut("mcp_servers").and_then(Item::as_table_like_mut) else {
         return Ok(false);
-    }
-    let existing_cmd = extract_toml_section_command(&existing, &["mcp_servers", "notes"]);
-    if !existing_cmd
-        .as_deref()
-        .map(is_notes_mcp_command)
-        .unwrap_or(false)
-    {
-        let found = existing_cmd.as_deref().unwrap_or("<unknown>");
-        return Err(io::Error::other(format!(
-            "Refusing to remove existing [mcp_servers.notes] in {} because it belongs to another command ({found})",
-            path.display()
-        )));
-    }
-    let (cleaned, removed) = remove_toml_section(&existing, &["mcp_servers", "notes"]);
-    if !removed {
+    };
+    let Some(existing) = servers.get("notes") else {
         return Ok(false);
-    }
-    atomic_write(path, cleaned.as_bytes())?;
+    };
+    ensure_owned_toml_entry(existing, path, "remove")?;
+    servers.remove("notes");
+    atomic_write(path, doc.to_string().as_bytes())?;
     Ok(true)
 }
 
-fn has_toml_section(content: &str, target: &[&str]) -> bool {
-    content
-        .lines()
-        .any(|line| is_toml_section_header(line, target))
+fn read_toml_document(path: &Path) -> io::Result<DocumentMut> {
+    if !path.exists() {
+        return Ok(DocumentMut::new());
+    }
+    let raw = fs::read_to_string(path)?;
+    raw.parse::<DocumentMut>()
+        .map_err(|err| io::Error::other(format!("Failed to parse {}: {err}", path.display())))
 }
 
-fn extract_toml_section_command(content: &str, target: &[&str]) -> Option<String> {
-    let mut in_section = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            if !trimmed.starts_with("[[") && is_toml_section_header(trimmed, target) {
-                in_section = true;
-                continue;
-            }
-            if in_section {
-                in_section = false;
-            }
-            continue;
-        }
-        if !in_section || trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((key, val)) = trimmed.split_once('=')
-            && parse_toml_key_path(key.trim()).as_deref() == Some(&["command".to_string()])
-        {
-            return parse_toml_string_value(val.trim());
-        }
+fn ensure_owned_toml_entry(entry: &Item, path: &Path, action: &str) -> io::Result<()> {
+    let cmd = entry
+        .as_table_like()
+        .and_then(|table| table.get("command"))
+        .and_then(Item::as_str);
+    if cmd.map(is_notes_mcp_command).unwrap_or(false) {
+        return Ok(());
     }
-    None
+    let found = cmd.unwrap_or("<unknown>");
+    Err(io::Error::other(format!(
+        "Refusing to {action} existing [mcp_servers.notes] in {} because it belongs to another command ({found})",
+        path.display()
+    )))
 }
 
-fn remove_toml_section(content: &str, target: &[&str]) -> (String, bool) {
-    let mut out = Vec::new();
-    let mut skipping = false;
-    let mut removed = false;
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
-            if is_toml_section_header(trimmed, target) {
-                skipping = true;
-                removed = true;
-                continue;
-            }
-            if skipping {
-                skipping = false;
-            }
-        } else if trimmed.starts_with("[[") && skipping {
-            skipping = false;
-        }
-        if !skipping {
-            out.push(line);
-        }
+fn ensure_owned_toml_value(entry: &TomlValue, path: &Path, action: &str) -> io::Result<()> {
+    let cmd = entry
+        .as_inline_table()
+        .and_then(|table| table.get("command"))
+        .and_then(TomlValue::as_str);
+    if cmd.map(is_notes_mcp_command).unwrap_or(false) {
+        return Ok(());
     }
-
-    let mut joined = out.join("\n");
-    if !joined.is_empty() && content.ends_with('\n') {
-        joined.push('\n');
-    }
-    (joined, removed)
-}
-
-fn is_toml_section_header(line: &str, target: &[&str]) -> bool {
-    let trimmed = line.trim();
-    let Some(rest) = trimmed.strip_prefix('[') else {
-        return false;
-    };
-    if rest.starts_with('[') {
-        return false;
-    }
-    let Some((header, trailing)) = split_toml_table_header(rest) else {
-        return false;
-    };
-    let trailing = trailing.trim();
-    if !trailing.is_empty() && !trailing.starts_with('#') {
-        return false;
-    }
-    let Some(segments) = parse_toml_key_path(header) else {
-        return false;
-    };
-    segments.len() == target.len() && segments.iter().zip(target).all(|(a, b)| a == b)
-}
-
-fn split_toml_table_header(s: &str) -> Option<(&str, &str)> {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in s.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                ']' => return Some((&s[..idx], &s[idx + 1..])),
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
-fn parse_toml_key_path(raw: &str) -> Option<Vec<String>> {
-    let mut segments = Vec::new();
-    let mut s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    loop {
-        s = s.trim_start();
-        if s.is_empty() {
-            return None;
-        }
-        let (seg, rest) = if let Some(after_quote) = s.strip_prefix('"') {
-            let mut end = None;
-            let mut escaped = false;
-            for (idx, ch) in after_quote.char_indices() {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    end = Some(idx);
-                    break;
-                }
-            }
-            let end = end?;
-            let quoted = &s[..=end + 1];
-            let unescaped: String = serde_json::from_str(quoted).ok()?;
-            (unescaped, &after_quote[end + 1..])
-        } else if let Some(after_quote) = s.strip_prefix('\'') {
-            let end = after_quote.find('\'')?;
-            (after_quote[..end].to_string(), &after_quote[end + 1..])
-        } else {
-            let end = s
-                .find(|c: char| c == '.' || c.is_whitespace())
-                .unwrap_or(s.len());
-            if end == 0 {
-                return None;
-            }
-            (s[..end].to_string(), &s[end..])
-        };
-        segments.push(seg);
-        let rest = rest.trim_start();
-        if rest.is_empty() {
-            return Some(segments);
-        }
-        s = rest.strip_prefix('.')?;
-    }
-}
-
-fn parse_toml_string_value(val: &str) -> Option<String> {
-    if let Some(after_quote) = val.strip_prefix('"') {
-        let mut end = None;
-        let mut escaped = false;
-        for (idx, ch) in after_quote.char_indices() {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                end = Some(idx);
-                break;
-            }
-        }
-        let end = end?;
-        serde_json::from_str(&val[..=end + 1]).ok()
-    } else if let Some(after_quote) = val.strip_prefix('\'') {
-        let end = after_quote.find('\'')?;
-        Some(after_quote[..end].to_string())
-    } else {
-        None
-    }
+    let found = cmd.unwrap_or("<unknown>");
+    Err(io::Error::other(format!(
+        "Refusing to {action} existing [mcp_servers.notes] in {} because it belongs to another command ({found})",
+        path.display()
+    )))
 }
 
 fn read_json_object(path: &Path) -> io::Result<Map<String, Value>> {
