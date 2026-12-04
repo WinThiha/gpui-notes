@@ -49,7 +49,7 @@ var
 begin
   Dir := ExpandConstant('{param:NOTESDIR|}');
   if Dir <> '' then
-    Result := AddQuotes(Dir)
+    Result := '-- ' + AddQuotes(Dir)
   else
     Result := '';
 end;

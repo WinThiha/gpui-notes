@@ -70,8 +70,15 @@ struct TrayPreferences {
     icon_visible: bool,
 }
 
+#[derive(Clone)]
+struct TrayIdentity {
+    instance_key: String,
+    tooltip: [u16; 128],
+}
+
 struct Shared {
     preferences: Mutex<TrayPreferences>,
+    identity: Mutex<TrayIdentity>,
     main_hwnd: AtomicIsize,
     commands: Arc<TrayCommands>,
 }
@@ -82,6 +89,13 @@ impl Shared {
             .preferences
             .lock()
             .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn identity(&self) -> TrayIdentity {
+        self.identity
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
     }
 }
 
@@ -117,6 +131,20 @@ impl TrayHandle {
 
     pub fn set_main_hwnd(&self, hwnd: isize) {
         self.shared.main_hwnd.store(hwnd, Ordering::Relaxed);
+    }
+
+    pub fn set_identity(&self, instance_key: String, folder_name: Option<&str>) {
+        let tooltip = format_tooltip(folder_name);
+        *self
+            .shared
+            .identity
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = TrayIdentity {
+            instance_key,
+            tooltip,
+        };
+        // SAFETY: this message carries no pointers and is handled by the tray thread.
+        unsafe { PostMessageW(self.hwnd as Handle, WM_UPDATE_IDENTITY, 0, 0) };
     }
 
     /// Must be called on the thread that owns the GPUI window.
@@ -155,22 +183,26 @@ pub fn start(
     settings: TraySettings,
     icon_visible: bool,
 ) -> io::Result<(TrayHandle, Arc<TrayCommands>)> {
+    let tooltip = format_tooltip(folder_name);
     let commands = Arc::new(TrayCommands::default());
     let shared = Arc::new(Shared {
         preferences: Mutex::new(TrayPreferences {
             settings,
             icon_visible,
         }),
+        identity: Mutex::new(TrayIdentity {
+            instance_key: instance_key.clone(),
+            tooltip,
+        }),
         main_hwnd: AtomicIsize::new(0),
         commands: commands.clone(),
     });
-    let tooltip = format_tooltip(folder_name);
     let (ready, result) = mpsc::sync_channel(1);
     let thread = {
         let shared = shared.clone();
         thread::Builder::new()
             .name("notes-tray".into())
-            .spawn(move || run(instance_key, tooltip, shared, ready))?
+            .spawn(move || run(instance_key, shared, ready))?
     };
     match result
         .recv()
@@ -211,7 +243,6 @@ struct TrayWindow {
     shared: Arc<Shared>,
     taskbar_created: u32,
     icon: Handle,
-    tooltip: [u16; 128],
     icon_added: Cell<bool>,
     menu_open: Cell<bool>,
     closing: Cell<bool>,
@@ -223,6 +254,7 @@ impl TrayWindow {
         if visible == self.icon_added.get() {
             return;
         }
+        let tooltip = self.shared.identity().tooltip;
         let mut data = NotifyIconData {
             size: size_of::<NotifyIconData>() as u32,
             hwnd,
@@ -230,7 +262,7 @@ impl TrayWindow {
             flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             callback_message: WM_TRAY_ICON,
             icon: self.icon,
-            tip: self.tooltip,
+            tip: tooltip,
             state: 0,
             state_mask: 0,
             info: [0; 256],
@@ -253,6 +285,34 @@ impl TrayWindow {
         };
         self.icon_added.set(added);
         self.skip_click.set(false);
+    }
+
+    fn update_identity(&self, hwnd: Handle) {
+        let identity = self.shared.identity();
+        let title = wide(&identity.instance_key);
+        // SAFETY: title is NUL-terminated and hwnd is owned by the tray thread.
+        unsafe { SetWindowTextW(hwnd, title.as_ptr()) };
+        if self.icon_added.get() {
+            let mut data = NotifyIconData {
+                size: size_of::<NotifyIconData>() as u32,
+                hwnd,
+                id: 1,
+                flags: NIF_TIP,
+                callback_message: 0,
+                icon: null_mut(),
+                tip: identity.tooltip,
+                state: 0,
+                state_mask: 0,
+                info: [0; 256],
+                version: 0,
+                info_title: [0; 64],
+                info_flags: 0,
+                guid: [0; 4],
+                balloon_icon: null_mut(),
+            };
+            // SAFETY: data has the NOTIFYICONDATAW layout and hwnd is owned by the tray thread.
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut data) };
+        }
     }
 
     fn icon_message(&self, hwnd: Handle, message: u32) {
@@ -347,7 +407,6 @@ impl Drop for TrayWindow {
 
 fn run(
     instance_key: String,
-    tooltip: [u16; 128],
     shared: Arc<Shared>,
     ready: mpsc::SyncSender<io::Result<isize>>,
 ) {
@@ -374,7 +433,6 @@ fn run(
             shared,
             taskbar_created,
             icon,
-            tooltip,
             icon_added: Cell::new(false),
             menu_open: Cell::new(false),
             closing: Cell::new(false),
@@ -453,6 +511,7 @@ unsafe extern "system" fn tray_wndproc(
             WM_APP_QUIT => state.shared.commands.send(TrayCommand::Quit),
             WM_TRAY_ICON => state.icon_message(hwnd, lparam as u32),
             WM_UPDATE_ICON => state.update_icon(hwnd, state.shared.preferences().icon_visible),
+            WM_UPDATE_IDENTITY => state.update_identity(hwnd),
             WM_CLOSE => {
                 state.closing.set(true);
                 if state.menu_open.get() {
@@ -597,6 +656,7 @@ const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_TRAY_ICON: u32 = 0x8000 + 12;
 const WM_UPDATE_ICON: u32 = 0x8000 + 13;
+const WM_UPDATE_IDENTITY: u32 = 0x8000 + 14;
 const SC_MINIMIZE: usize = 0xf020;
 
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
@@ -607,6 +667,7 @@ const LR_DEFAULTCOLOR: u32 = 0;
 const SM_CXSMICON: i32 = 49;
 const SM_CYSMICON: i32 = 50;
 const NIM_ADD: u32 = 0;
+const NIM_MODIFY: u32 = 1;
 const NIM_DELETE: u32 = 2;
 const NIM_SETVERSION: u32 = 4;
 const NOTIFYICON_VERSION: u32 = 3;
@@ -711,6 +772,7 @@ unsafe extern "system" {
         param: *const c_void,
     ) -> Handle;
     fn DestroyWindow(hwnd: Handle) -> i32;
+    fn SetWindowTextW(hwnd: Handle, text: *const u16) -> i32;
     fn DefWindowProcW(hwnd: Handle, message: u32, wparam: usize, lparam: isize) -> isize;
     #[cfg_attr(target_pointer_width = "32", link_name = "GetWindowLongW")]
     fn GetWindowLongPtrW(hwnd: Handle, index: i32) -> isize;

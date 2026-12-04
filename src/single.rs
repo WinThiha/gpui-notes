@@ -161,7 +161,9 @@ pub fn focus_existing(title: &str) -> bool {
     true
 }
 
-pub fn acquire_or_activate(root: &Path, title: &str, minimized: bool) -> AcquireResult {
+/// Try to acquire the single-instance mutex for `root` without activating any
+/// existing window. Returns `None` when another Notes instance already owns it.
+pub fn try_acquire(root: &Path) -> Option<InstanceGuard> {
     let key = instance_key(root);
     let name = wide(&mutex_name(&key));
     // SAFETY: the name is NUL-terminated and the returned handle, if any, is owned.
@@ -171,15 +173,24 @@ pub fn acquire_or_activate(root: &Path, title: &str, minimized: bool) -> Acquire
         (handle, already_exists)
     };
     let guard = InstanceGuard(handle);
-    if !already_exists {
+    if already_exists {
+        drop(guard);
+        None
+    } else {
+        Some(guard)
+    }
+}
+
+pub fn acquire_or_activate(root: &Path, title: &str, minimized: bool) -> AcquireResult {
+    if let Some(guard) = try_acquire(root) {
         // The app can still launch if Windows fails to create the mutex.
         return AcquireResult::Acquired(guard);
     }
-    drop(guard);
     if minimized {
         return AcquireResult::Existing;
     }
 
+    let key = instance_key(root);
     let windows = InstanceWindows::new(&key, title);
     let deadline = Instant::now() + ACTIVATION_TIMEOUT;
     loop {

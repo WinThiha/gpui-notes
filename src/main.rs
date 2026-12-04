@@ -232,6 +232,7 @@ struct Preview {
 pub(crate) struct Desktop {
     pub(crate) no_tray: bool,
     allow_quit: bool,
+    instance_guard: single::InstanceGuard,
     tray: TrayHandle,
     controller: Arc<WindowController>,
 }
@@ -239,6 +240,7 @@ pub(crate) struct Desktop {
 enum TrayWindowAction {
     Hide,
     Show,
+    Quit,
     None,
 }
 
@@ -420,10 +422,8 @@ impl NotesApp {
                             })
                         });
                     }
+                    TrayWindowAction::Quit => break,
                     TrayWindowAction::None => {}
-                }
-                if matches!(command, TrayCommand::Quit) {
-                    break;
                 }
             }
         });
@@ -603,6 +603,33 @@ impl NotesApp {
         let target = new_dir
             .clone()
             .unwrap_or_else(settings::default_notes_dir);
+        if self.notes_arg.is_some() {
+            if let Err(err) = Store::open(target) {
+                self.fail("Could not open folder", err, cx);
+                return;
+            }
+            self.settings.general.notes_dir = new_dir;
+            self.save_settings(cx);
+            self.status = "Saved default folder (active session uses command-line folder)".into();
+            cx.notify();
+            return;
+        }
+        let current_key = single::instance_key(&self.store.root);
+        let new_key = single::instance_key(&target);
+        let new_guard = if new_key != current_key {
+            match single::try_acquire(&target) {
+                Some(guard) => Some(guard),
+                None => {
+                    let target_title = format!("Notes — {}", target.display());
+                    let _ = single::acquire_or_activate(&target, &target_title, false);
+                    self.status = "Another Notes window is already open for that folder".into();
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let new_store = match Store::open(target.clone()) {
             Ok(store) => store,
             Err(err) => {
@@ -610,13 +637,15 @@ impl NotesApp {
                 return;
             }
         };
+        if let Some(guard) = new_guard {
+            self.desktop.instance_guard = guard;
+            let folder_name = tray_folder_name(&target, &new_key);
+            self.desktop
+                .tray
+                .set_identity(new_key, folder_name.as_deref());
+        }
         self.settings.general.notes_dir = new_dir;
         self.save_settings(cx);
-        if self.notes_arg.is_some() {
-            self.status = "Saved default folder (active session uses command-line folder)".into();
-            cx.notify();
-            return;
-        }
         self.store = new_store;
         self.current = None;
         self.preview = None;
@@ -693,7 +722,9 @@ impl NotesApp {
                         return;
                     }
                     match updater::apply_and_relaunch(&prepared, notes_arg.as_deref()) {
-                        Ok(()) => this.quit(cx),
+                        Ok(()) => {
+                            let _ = this.quit(cx);
+                        }
                         Err(err) => {
                             this.update_state = UpdateState::Error(err);
                             cx.notify();
@@ -710,7 +741,9 @@ impl NotesApp {
     }
 
     fn should_close(&mut self, cx: &mut Context<Self>) -> bool {
-        self.flush_save(cx);
+        if !self.flush_save(cx) {
+            return false;
+        }
         if !self.desktop.allow_quit
             && effective_tray(self.settings.tray, self.desktop.no_tray)
             && self.settings.tray.close_action == CloseAction::Tray
@@ -726,11 +759,14 @@ impl NotesApp {
         }
     }
 
-    fn quit(&mut self, cx: &mut Context<Self>) {
-        self.flush_save(cx);
+    fn quit(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.flush_save(cx) {
+            return false;
+        }
         self.desktop.allow_quit = true;
         self.desktop.tray.shutdown();
         cx.quit();
+        true
     }
 
     fn handle_tray_command(
@@ -742,8 +778,11 @@ impl NotesApp {
         let tray_enabled = effective_tray(self.settings.tray, self.desktop.no_tray);
         match command {
             TrayCommand::Quit => {
-                self.quit(cx);
-                TrayWindowAction::None
+                if self.quit(cx) {
+                    TrayWindowAction::Quit
+                } else {
+                    TrayWindowAction::Show
+                }
             }
             TrayCommand::ToggleStartup => {
                 self.set_startup_enabled(!settings::is_startup_enabled(), cx);
@@ -3217,7 +3256,9 @@ impl Render for NotesApp {
                 this.flush_save(cx);
             }))
             .on_action(cx.listener(|this, _: &CloseNote, window, cx| this.close_note(window, cx)))
-            .on_action(cx.listener(|this, _: &QuitApp, _, cx| this.quit(cx)))
+            .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
+                this.quit(cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings(window, cx);
             }))
@@ -3358,6 +3399,16 @@ impl Args {
     }
 }
 
+fn tray_folder_name(root: &Path, key: &str) -> Option<String> {
+    (key != single::instance_key(&settings::default_notes_dir())).then(|| {
+        root.file_name()
+            .or_else(|| Path::new(key).file_name())
+            .unwrap_or(root.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
 pub(crate) fn effective_tray(settings: TraySettings, no_tray: bool) -> bool {
     settings.tray_enabled && !no_tray
 }
@@ -3387,7 +3438,7 @@ fn main() {
         single::quit_existing(&root, &title);
         return;
     }
-    let single::AcquireResult::Acquired(_instance_guard) =
+    let single::AcquireResult::Acquired(instance_guard) =
         single::acquire_or_activate(&root, &title, args.minimized)
     else {
         return;
@@ -3398,13 +3449,7 @@ fn main() {
     let settings_warning = loaded.warning;
     let icon_visible = effective_tray(settings.tray, args.no_tray);
     let key = single::instance_key(&root);
-    let folder_name = (key != single::instance_key(&settings::default_notes_dir())).then(|| {
-        root.file_name()
-            .or_else(|| Path::new(&key).file_name())
-            .unwrap_or(root.as_os_str())
-            .to_string_lossy()
-            .into_owned()
-    });
+    let folder_name = tray_folder_name(&root, &key);
     let (tray, commands) = tray::start(key, folder_name.as_deref(), settings.tray, icon_visible)
         .expect("failed to start the Windows tray and instance handler");
     let store = Store::open(root.clone())
@@ -3455,6 +3500,7 @@ fn main() {
             let desktop = Desktop {
                 no_tray: args.no_tray,
                 allow_quit: false,
+                instance_guard,
                 tray,
                 controller,
             };

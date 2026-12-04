@@ -240,7 +240,7 @@ pub fn apply_and_relaunch(
             let mut cmd = Command::new(&current_exe);
             cmd.arg("--wait-pid").arg(std::process::id().to_string());
             if let Some(dir) = notes_dir {
-                cmd.arg(dir);
+                cmd.arg("--").arg(dir);
             }
             if let Err(err) = cmd.spawn() {
                 let _ = fs::remove_file(&current_exe);
