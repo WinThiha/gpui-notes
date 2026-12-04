@@ -89,7 +89,6 @@ enum Overlay {
     None,
     Switcher,
     NewFolder,
-    NewTaskList,
     GoToLine,
     /// Folder pickers for moving / copying `overlay_note`.
     MoveTo,
@@ -1399,7 +1398,6 @@ impl NotesApp {
         self.overlay = overlay;
         let placeholder = match overlay {
             Overlay::NewFolder => "New folder name  (use / for subfolders)",
-            Overlay::NewTaskList => "New task list name",
             Overlay::GoToLine => "Go to line number",
             Overlay::MoveTo => "Move to folder…",
             Overlay::CopyTo => "Copy to folder…",
@@ -1423,7 +1421,7 @@ impl NotesApp {
                 // Notes containing the words first (title matches lead), each
                 // with its matching line; then looser fuzzy title matches.
                 if !query.trim().is_empty() {
-                    for hit in self.store.search_all(&query) {
+                    for hit in self.store.search(&query, None, None) {
                         self.overlay_items.push(hit.index);
                         self.overlay_snips.push(hit.snippet);
                     }
@@ -1472,10 +1470,6 @@ impl NotesApp {
                     // A row with a snippet matched in the text: jump to the match.
                     if self.overlay_snips.get(self.overlay_sel).is_some_and(|s| !s.is_empty()) {
                         self.open_hit(path, typed, window, cx);
-                    } else if self.store.notes[i].is_task_note() {
-                        if self.flush_save(cx) {
-                            self.open_task_view(TaskView::List(path), window, cx);
-                        }
                     } else {
                         self.open_note(path, window, cx);
                     }
@@ -1494,16 +1488,6 @@ impl NotesApp {
             Overlay::RenameFolder => {
                 let folder = std::mem::take(&mut self.overlay_folder);
                 self.rename_folder_to(folder, typed, window, cx);
-            }
-            Overlay::NewTaskList => {
-                match self.store.create_task_list(&typed) {
-                    Ok(path) => {
-                        self.status = SharedString::default();
-                        self.refresh(cx);
-                        self.open_task_view(TaskView::List(path), window, cx);
-                    }
-                    Err(err) => self.fail("Could not create task list", err, cx),
-                }
             }
             Overlay::NewFolder => {
                 let folder = match &self.filter {
@@ -1803,7 +1787,6 @@ impl NotesApp {
         self.store
             .notes
             .iter()
-            .filter(|note| note.is_task_note())
             .flat_map(|note| &note.tasks)
             .filter(|task| view.includes(task, today))
             .count()
@@ -1834,12 +1817,9 @@ impl NotesApp {
             .store
             .notes
             .iter()
-            .filter(|note| {
-                note.is_task_note()
-                    && match &self.task_view {
-                        TaskView::List(path) => note.path == *path,
-                        _ => true,
-                    }
+            .filter(|note| match &self.task_view {
+                TaskView::List(path) => note.path == *path,
+                _ => !note.tasks.is_empty(),
             })
             .collect();
         notes.sort_by(|a, b| (&a.title, &a.folder, &a.path).cmp(&(&b.title, &b.folder, &b.path)));
@@ -1877,23 +1857,7 @@ impl NotesApp {
                     });
             }
         } else if self.workspace != Workspace::Tasks {
-            let today = SimpleDate::today();
-            let notes = self.store.task_notes();
-            let inbox = notes.first().copied().filter(|&i| {
-                let note = &self.store.notes[i];
-                note.folder.eq_ignore_ascii_case("Tasks")
-                    && note.title.eq_ignore_ascii_case("Inbox")
-            });
-            let view = inbox
-                .or_else(|| {
-                    notes
-                        .into_iter()
-                        .find(|&i| Self::open_task_count(&self.store.notes[i], today) > 0)
-                })
-                .map_or(TaskView::AllOpen, |i| {
-                    TaskView::List(self.store.notes[i].path.clone())
-                });
-            self.open_task_view(view, window, cx);
+            self.open_task_view(TaskView::AllOpen, window, cx);
             return;
         }
         self.recorder = None;
@@ -2027,29 +1991,6 @@ impl NotesApp {
         self.preview = None;
         self.return_to_tasks = Some(TaskEditorReturn::List);
         self.focus_editor(window, cx);
-    }
-
-    fn send_to_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let state = self.editor.read(cx);
-        let lines = edit::extract_task_lines(&state.value(), state.selected_range());
-        if lines.is_empty() {
-            self.status = "Select lines to send to Tasks".into();
-            cx.notify();
-            return;
-        }
-        if !self.flush_save(cx) {
-            return;
-        }
-        let result = self.store.ensure_inbox().and_then(|inbox| {
-            let result = self.store.append_tasks(&inbox, &lines);
-            self.update_task_note(&inbox, window, cx);
-            result
-        });
-        match result {
-            Ok(count) => self.status = format!("Sent {count} task(s) to Tasks/Inbox").into(),
-            Err(err) => self.fail("Could not send to Tasks", err, cx),
-        }
-        cx.notify();
     }
 
     fn on_task_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2707,7 +2648,7 @@ impl NotesApp {
                 .pt_3()
                 .text_xs()
                 .text_color(muted)
-                .child("LISTS"),
+                .child("NOTES"),
         );
         for i in self.store.task_notes() {
             let note = &self.store.notes[i];
@@ -2746,6 +2687,11 @@ impl NotesApp {
         for (i, &(note, task)) in rows.iter().enumerate() {
             if !matches!(self.task_view, TaskView::List(_)) && group != Some(&note.path) {
                 group = Some(&note.path);
+                let group_label = if note.folder.is_empty() {
+                    note.title.clone()
+                } else {
+                    format!("{} · {}", note.title, note.folder)
+                };
                 list = list.child(
                     div()
                         .px_4()
@@ -2753,7 +2699,7 @@ impl NotesApp {
                         .pb_1()
                         .text_xs()
                         .text_color(muted)
-                        .child(format!("{} · {}", note.title, note.folder)),
+                        .child(group_label),
                 );
             }
             let target = TaskTarget::new(note, task.marker.clone());
@@ -2950,15 +2896,6 @@ impl NotesApp {
                             .p_2()
                             .gap_1()
                             .child(
-                                Button::new("new-task-list")
-                                    .small()
-                                    .ghost()
-                                    .label("+ New list")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show_overlay(Overlay::NewTaskList, window, cx)
-                                    })),
-                            )
-                            .child(
                                 Button::new("back-to-notes")
                                     .small()
                                     .ghost()
@@ -3096,9 +3033,6 @@ impl NotesApp {
     /// Panel toggles, the note title and its actions.
     fn render_toolbar(&self, has_note: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let markdown = self.current.as_deref().is_some_and(is_markdown);
-        let is_task_note = self.current.as_deref()
-            .and_then(|path| self.store.index_of(path))
-            .is_some_and(|i| self.store.notes[i].is_task_note());
         h_flex()
             .p_2()
             .gap_2()
@@ -3148,19 +3082,6 @@ impl NotesApp {
                         .tooltip("Create a task from each selected line")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.edit_lines(edit::make_task, window, cx);
-                            this.focus_editor(window, cx);
-                        })),
-                )
-            })
-            .when(has_note && self.preview.is_none() && !is_task_note, |el| {
-                el.child(
-                    Button::new("send-to-tasks")
-                        .small()
-                        .ghost()
-                        .label("Send to Tasks")
-                        .tooltip("Copy selected lines to the Tasks Inbox")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.send_to_tasks(window, cx);
                             this.focus_editor(window, cx);
                         })),
                 )
@@ -3466,12 +3387,6 @@ impl NotesApp {
                         this.confirm_overlay(window, cx);
                     }))
                     .child(div().truncate().child(title))
-                    .when(self.overlay == Overlay::Switcher && self.store.notes[i].is_task_note(), |el| {
-                        el.child(
-                            div().flex_shrink_0().rounded_md().border_1().border_color(border)
-                                .px_1().text_xs().text_color(muted).child("Tasks"),
-                        )
-                    })
                     .child(div().truncate().text_xs().text_color(muted).child(detail)),
             );
         }

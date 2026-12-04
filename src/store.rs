@@ -14,13 +14,6 @@ use sha2::{Digest, Sha256};
 
 use crate::tasks::{self, NoteTask, SimpleDate, TaskStatus};
 
-pub fn is_tasks_folder(folder: &str) -> bool {
-    folder
-        .split('/')
-        .next()
-        .is_some_and(|name| name.eq_ignore_ascii_case("Tasks"))
-}
-
 pub fn is_private_folder(folder: &str) -> bool {
     folder
         .split('/')
@@ -49,10 +42,6 @@ pub struct Note {
 }
 
 impl Note {
-    pub fn is_task_note(&self) -> bool {
-        is_tasks_folder(&self.folder)
-    }
-
     pub fn is_private(&self) -> bool {
         is_private_folder(&self.folder) || self.tags.iter().any(|tag| tag == "private")
     }
@@ -249,15 +238,13 @@ impl Store {
     pub fn folders(&self) -> Vec<String> {
         let mut set = std::collections::BTreeSet::new();
         collect_dirs(&self.root, &self.root, &mut set);
-        set.into_iter()
-            .filter(|folder| !is_tasks_folder(folder))
-            .collect()
+        set.into_iter().collect()
     }
 
     /// Every tag with the number of notes using it, sorted by name.
     pub fn tags(&self) -> Vec<(String, usize)> {
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for note in self.notes.iter().filter(|note| !note.is_task_note()) {
+        for note in &self.notes {
             for tag in &note.tags {
                 *counts.entry(tag).or_default() += 1;
             }
@@ -266,10 +253,7 @@ impl Store {
     }
 
     pub fn note_count(&self) -> usize {
-        self.notes
-            .iter()
-            .filter(|note| !note.is_task_note())
-            .count()
+        self.notes.len()
     }
 
     pub fn task_notes(&self) -> Vec<usize> {
@@ -277,17 +261,12 @@ impl Store {
             .notes
             .iter()
             .enumerate()
-            .filter_map(|(index, note)| note.is_task_note().then_some(index))
+            .filter_map(|(index, note)| (!note.tasks.is_empty()).then_some(index))
             .collect();
         indices.sort_by(|&a, &b| {
             let (a, b) = (&self.notes[a], &self.notes[b]);
-            let is_inbox = |note: &Note| {
-                note.folder.eq_ignore_ascii_case("Tasks")
-                    && note.title.eq_ignore_ascii_case("Inbox")
-            };
-            is_inbox(b)
-                .cmp(&is_inbox(a))
-                .then_with(|| b.modified.cmp(&a.modified))
+            b.modified
+                .cmp(&a.modified)
                 .then_with(|| a.title.cmp(&b.title))
         });
         indices
@@ -297,26 +276,9 @@ impl Store {
     /// title or the content. Title matches come first, then newest first.
     /// `folder` and `tag` narrow the result when set.
     pub fn search(&self, query: &str, folder: Option<&str>, tag: Option<&str>) -> Vec<SearchHit> {
-        self.search_notes(query, folder, tag, folder.is_some())
-    }
-
-    pub fn search_all(&self, query: &str) -> Vec<SearchHit> {
-        self.search_notes(query, None, None, true)
-    }
-
-    fn search_notes(
-        &self,
-        query: &str,
-        folder: Option<&str>,
-        tag: Option<&str>,
-        include_tasks: bool,
-    ) -> Vec<SearchHit> {
         let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         let mut hits: Vec<(bool, SearchHit)> = Vec::new();
         for (index, note) in self.notes.iter().enumerate() {
-            if !include_tasks && note.is_task_note() {
-                continue;
-            }
             if let Some(folder) = folder {
                 let inside = note.folder == folder
                     || note
@@ -420,62 +382,6 @@ impl Store {
         fs::create_dir_all(self.root.join(clean.join("/")))
     }
 
-    fn tasks_dir(&self) -> io::Result<PathBuf> {
-        let default = self.root.join("Tasks");
-        let mut matching = None;
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name.eq_ignore_ascii_case(std::ffi::OsStr::new("Tasks")) && entry.path().is_dir() {
-                if name == "Tasks" {
-                    return Ok(default);
-                }
-                matching = Some(entry.path());
-            }
-        }
-        if let Some(path) = matching {
-            return Ok(path);
-        }
-        fs::create_dir_all(&default)?;
-        Ok(default)
-    }
-
-    pub fn ensure_inbox(&mut self) -> io::Result<PathBuf> {
-        let dir = self.tasks_dir()?;
-        let mut path = dir.join("Inbox.md");
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            if entry
-                .file_name()
-                .eq_ignore_ascii_case(std::ffi::OsStr::new("Inbox.md"))
-                && entry.path().is_file()
-            {
-                path = entry.path();
-                break;
-            }
-        }
-        if !path.is_file() {
-            match fs::File::create_new(&path) {
-                Ok(_) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists && path.is_file() => {}
-                Err(err) => return Err(err),
-            }
-        }
-        if self.index_of(&path).is_none() {
-            self.add_loaded(path.clone());
-        }
-        Ok(path)
-    }
-
-    pub fn create_task_list(&mut self, name: &str) -> io::Result<PathBuf> {
-        let dir = self.tasks_dir()?;
-        let folder = dir
-            .file_name()
-            .expect("Tasks directory has a name")
-            .to_string_lossy();
-        self.create(&folder, name)
-    }
-
     pub fn append_tasks(&mut self, path: &Path, lines: &[String]) -> io::Result<usize> {
         let mut lines = lines
             .iter()
@@ -491,17 +397,31 @@ impl Store {
         let newline: &[u8] = if self.notes[i].crlf { b"\r\n" } else { b"\n" };
         let trailing_newline = revision.is_empty() || revision.ends_with(b"\n");
         let mut raw = revision.to_vec();
+        let mut marker_offsets = Vec::new();
         let mut count = 0;
         for line in lines {
             if !raw.is_empty() && !raw.ends_with(b"\n") {
                 raw.extend_from_slice(newline);
             }
+            let prefix_len = String::from_utf8_lossy(&raw).replace("\r\n", "\n").len();
+            marker_offsets.push(prefix_len + 2);
             raw.extend_from_slice(b"- [ ] ");
             raw.extend_from_slice(line.as_bytes());
             count += 1;
         }
         if trailing_newline {
             raw.extend_from_slice(newline);
+        }
+        let candidate = String::from_utf8_lossy(&raw).replace("\r\n", "\n");
+        let indexed = tasks::index(&candidate);
+        if !marker_offsets.iter().all(|&offset| {
+            indexed
+                .iter()
+                .any(|task| task.marker.start == offset && task.status == TaskStatus::Open)
+        }) {
+            return Err(invalid_input(
+                "Could not append task at the end of this note.",
+            ));
         }
         self.write_checked(i, path, &revision, raw)?;
         Ok(count)
@@ -2027,52 +1947,47 @@ mod tests {
     }
 
     #[test]
-    fn separates_task_notes_from_notes_views_and_includes_them_in_unified_search() -> io::Result<()>
-    {
+    fn includes_all_folders_and_lists_notes_with_tasks() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path().to_owned())?;
         let note = store.create("TasksArchive", "Regular")?;
         let task_list = store.create("tAsKs/Work", "Project")?;
         let inbox = store.create("tAsKs", "iNbOx")?;
-        store.save(&note, "shared #notes")?;
+        store.save(&note, "shared #notes\n- [ ] regular task")?;
         store.save(&inbox, "shared #tasks")?;
-        store.save(&task_list, "shared #tasks")?;
+        store.save(&task_list, "shared #tasks\n- [ ] project task")?;
         assert_eq!(store.notes.len(), 3);
-        assert_eq!(store.note_count(), 1);
-        assert_eq!(store.folders(), ["TasksArchive"]);
-        assert_eq!(store.tags(), [("notes".to_owned(), 1)]);
-        let hits = store.search("shared", None, None);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(store.notes[hits[0].index].path, note);
+        assert_eq!(store.note_count(), 3);
+        assert_eq!(store.folders(), ["TasksArchive", "tAsKs", "tAsKs/Work"]);
+        assert_eq!(
+            store.tags(),
+            [("notes".to_owned(), 1), ("tasks".to_owned(), 2)]
+        );
+        assert_eq!(store.search("shared", None, None).len(), 3);
         assert_eq!(store.search("shared", Some("tAsKs"), None).len(), 2);
-        assert_eq!(store.search_all("shared").len(), 3);
         assert_eq!(
             store.fuzzy_titles_all("proj"),
             [store.index_of(&task_list).unwrap()]
         );
-        assert_eq!(
-            store.task_notes(),
-            [
-                store.index_of(&inbox).unwrap(),
-                store.index_of(&task_list).unwrap()
-            ]
-        );
-        assert_eq!(store.ensure_inbox()?, inbox);
+        let mut with_tasks = store.task_notes();
+        with_tasks.sort();
+        let mut expected = vec![
+            store.index_of(&note).unwrap(),
+            store.index_of(&task_list).unwrap(),
+        ];
+        expected.sort();
+        assert_eq!(with_tasks, expected);
         Ok(())
     }
 
     #[test]
-    fn creates_inbox_once_and_appends_with_existing_line_endings() -> io::Result<()> {
+    fn appends_tasks_with_existing_line_endings() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path().to_owned())?;
-        let inbox = store.ensure_inbox()?;
-        assert_eq!(inbox, dir.path().join("Tasks/Inbox.md"));
-        assert_eq!(store.ensure_inbox()?, inbox);
-        let list = store.create_task_list("Other")?;
-        assert_eq!(list, dir.path().join("Tasks/Other.md"));
+        let note = store.create("", "Checklist")?;
         let lines = [" first ".into(), " ".into(), "second".into()];
-        assert_eq!(store.append_tasks(&inbox, &lines)?, 2);
-        assert_eq!(fs::read(&inbox)?, b"- [ ] first\n- [ ] second\n");
+        assert_eq!(store.append_tasks(&note, &lines)?, 2);
+        assert_eq!(fs::read(&note)?, b"- [ ] first\n- [ ] second\n");
         for (before, after) in [
             (
                 "Header\r\n\r\n- [ ] existing\r\n",
@@ -2083,12 +1998,24 @@ mod tests {
                 "Header\r\n\r\n- [ ] existing\r\n- [ ] first\r\n- [ ] second",
             ),
         ] {
-            fs::write(&list, before)?;
+            fs::write(&note, before)?;
             store.reload();
-            assert_eq!(store.append_tasks(&list, &lines)?, 2);
-            assert_eq!(fs::read(&list)?, after.as_bytes());
-            assert_eq!(store.notes[store.index_of(&list).unwrap()].tasks.len(), 3);
+            assert_eq!(store.append_tasks(&note, &lines)?, 2);
+            assert_eq!(fs::read(&note)?, after.as_bytes());
+            assert_eq!(store.notes[store.index_of(&note).unwrap()].tasks.len(), 3);
         }
+        let lone_cr = "- [ ] existing\r";
+        fs::write(&note, lone_cr)?;
+        store.reload();
+        assert_eq!(store.append_tasks(&note, &["next".into()])?, 1);
+        assert_eq!(fs::read(&note)?, b"- [ ] existing\r\n- [ ] next");
+        assert_eq!(store.notes[store.index_of(&note).unwrap()].tasks.len(), 2);
+        let fenced = "- [ ] existing\n\n```rust\nfn main() {}\n";
+        fs::write(&note, fenced)?;
+        store.reload();
+        assert!(store.append_tasks(&note, &["inside fence".into()]).is_err());
+        assert_eq!(fs::read_to_string(&note)?, fenced);
+        assert_eq!(store.notes[store.index_of(&note).unwrap()].tasks.len(), 1);
         Ok(())
     }
 
