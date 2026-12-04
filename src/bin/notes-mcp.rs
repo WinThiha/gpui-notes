@@ -101,22 +101,67 @@ fn run() -> io::Result<()> {
             return Ok(());
         }
         let (command, server_args) = server_command_and_args(root.as_deref(), read_only)?;
+        let mut failed = Vec::new();
         for client in targets {
-            let path = mcp_install::install_client(client, &command, &server_args)?;
-            println!("Installed notes MCP for {} ({})", client.display_name(), path.display());
+            match mcp_install::install_client(client, &command, &server_args) {
+                Ok(path) => {
+                    println!(
+                        "Installed notes MCP for {} ({})",
+                        client.display_name(),
+                        path.display()
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Failed to install notes MCP for {}: {err}",
+                        client.display_name()
+                    );
+                    failed.push(client.id());
+                }
+            }
+        }
+        if !failed.is_empty() {
+            return Err(io::Error::other(format!(
+                "MCP install failed for: {}",
+                failed.join(", ")
+            )));
         }
         return Ok(());
     }
 
     if !uninstall_clients.is_empty() {
         let targets = mcp_install::resolve_clients(&uninstall_clients)?;
+        let mut failed = Vec::new();
         for client in targets {
-            let (path, removed) = mcp_install::uninstall_client(client)?;
-            if removed {
-                println!("Removed notes MCP from {} ({})", client.display_name(), path.display());
-            } else {
-                println!("notes MCP was not configured for {} ({})", client.display_name(), path.display());
+            match mcp_install::uninstall_client(client) {
+                Ok((path, true)) => {
+                    println!(
+                        "Removed notes MCP from {} ({})",
+                        client.display_name(),
+                        path.display()
+                    );
+                }
+                Ok((path, false)) => {
+                    println!(
+                        "notes MCP was not configured for {} ({})",
+                        client.display_name(),
+                        path.display()
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Failed to remove notes MCP for {}: {err}",
+                        client.display_name()
+                    );
+                    failed.push(client.id());
+                }
             }
+        }
+        if !failed.is_empty() {
+            return Err(io::Error::other(format!(
+                "MCP uninstall failed for: {}",
+                failed.join(", ")
+            )));
         }
         return Ok(());
     }

@@ -125,6 +125,9 @@ if ($hasMcp) {
         $mcpArgs = @('--install', ($McpClients -join ','))
         if ($McpReadOnly) { $mcpArgs += '--read-only' }
         & $mcpExe @mcpArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "MCP registration failed for one or more clients (exit code $LASTEXITCODE). Review the errors above."
+        }
     } else {
         Write-Host "To connect AI clients via MCP, run: `"$mcpExe`" --install detected"
     }

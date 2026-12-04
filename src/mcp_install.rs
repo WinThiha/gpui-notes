@@ -180,20 +180,72 @@ pub fn is_installed_at(client: Client, path: &Path) -> bool {
         Client::ClaudeDesktop | Client::ClaudeCode | Client::Cursor | Client::Antigravity => {
             serde_json::from_str::<Value>(&raw)
                 .ok()
-                .and_then(|v| v.get("mcpServers")?.get("notes").map(|_| true))
+                .and_then(|v| {
+                    let cmd = v.get("mcpServers")?.get("notes")?.get("command")?.as_str()?;
+                    Some(is_notes_mcp_command(cmd))
+                })
                 .unwrap_or(false)
         }
         Client::Opencode => serde_json::from_str::<Value>(&raw)
             .ok()
-            .and_then(|v| v.get("mcp")?.get("notes").map(|_| true))
+            .and_then(|v| {
+                let cmd = v
+                    .get("mcp")?
+                    .get("notes")?
+                    .get("command")?
+                    .as_array()?
+                    .first()?
+                    .as_str()?;
+                Some(is_notes_mcp_command(cmd))
+            })
             .unwrap_or(false),
-        Client::Codex => raw.lines().any(|line| is_toml_section_header(line, "mcp_servers.notes")),
+        Client::Codex => extract_toml_section_command(&raw, &["mcp_servers", "notes"])
+            .as_deref()
+            .map(is_notes_mcp_command)
+            .unwrap_or(false),
     }
+}
+
+fn is_notes_mcp_command(command: &str) -> bool {
+    let file_name = command
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(command)
+        .trim();
+    file_name.eq_ignore_ascii_case("notes-mcp.exe") || file_name.eq_ignore_ascii_case("notes-mcp")
+}
+
+fn ensure_owned_json_entry(
+    entry: &Value,
+    path: &Path,
+    action: &str,
+    opencode: bool,
+) -> io::Result<()> {
+    let cmd = if opencode {
+        entry
+            .get("command")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+    } else {
+        entry.get("command").and_then(Value::as_str)
+    };
+    if cmd.map(is_notes_mcp_command).unwrap_or(false) {
+        return Ok(());
+    }
+    let found = cmd.unwrap_or("<unknown>");
+    Err(io::Error::other(format!(
+        "Refusing to {action} existing 'notes' MCP entry in {} because it belongs to another command ({found})",
+        path.display()
+    )))
 }
 
 fn install_json_mcp_servers(path: &Path, command: &str, args: &[String]) -> io::Result<()> {
     let mut root = read_json_object(path)?;
     let servers = ensure_object_field(&mut root, "mcpServers")?;
+    if let Some(existing) = servers.get("notes") {
+        ensure_owned_json_entry(existing, path, "overwrite", false)?;
+    }
     servers.insert(
         "notes".into(),
         json!({
@@ -207,6 +259,9 @@ fn install_json_mcp_servers(path: &Path, command: &str, args: &[String]) -> io::
 fn install_opencode_json(path: &Path, command: &str, args: &[String]) -> io::Result<()> {
     let mut root = read_json_object(path)?;
     let mcp = ensure_object_field(&mut root, "mcp")?;
+    if let Some(existing) = mcp.get("notes") {
+        ensure_owned_json_entry(existing, path, "overwrite", true)?;
+    }
     let mut cmd = Vec::with_capacity(1 + args.len());
     cmd.push(command.to_string());
     cmd.extend(args.iter().cloned());
@@ -226,9 +281,11 @@ fn uninstall_json_key(path: &Path, section: &str, key: &str) -> io::Result<bool>
     let Some(table) = root.get_mut(section).and_then(Value::as_object_mut) else {
         return Ok(false);
     };
-    if table.remove(key).is_none() {
+    let Some(existing) = table.get(key) else {
         return Ok(false);
-    }
+    };
+    ensure_owned_json_entry(existing, path, "remove", section == "mcp")?;
+    table.remove(key);
     write_json_object(path, &root)?;
     Ok(true)
 }
@@ -239,7 +296,21 @@ fn install_codex_toml(path: &Path, command: &str, args: &[String]) -> io::Result
     } else {
         String::new()
     };
-    let (cleaned, _) = remove_toml_section(&existing, "mcp_servers.notes");
+    if has_toml_section(&existing, &["mcp_servers", "notes"]) {
+        let existing_cmd = extract_toml_section_command(&existing, &["mcp_servers", "notes"]);
+        if !existing_cmd
+            .as_deref()
+            .map(is_notes_mcp_command)
+            .unwrap_or(false)
+        {
+            let found = existing_cmd.as_deref().unwrap_or("<unknown>");
+            return Err(io::Error::other(format!(
+                "Refusing to overwrite existing [mcp_servers.notes] in {} because it belongs to another command ({found})",
+                path.display()
+            )));
+        }
+    }
+    let (cleaned, _) = remove_toml_section(&existing, &["mcp_servers", "notes"]);
     let mut out = cleaned.trim_end().to_string();
     if !out.is_empty() {
         out.push_str("\n\n");
@@ -258,7 +329,22 @@ fn install_codex_toml(path: &Path, command: &str, args: &[String]) -> io::Result
 
 fn uninstall_codex_toml(path: &Path) -> io::Result<bool> {
     let existing = fs::read_to_string(path)?;
-    let (cleaned, removed) = remove_toml_section(&existing, "mcp_servers.notes");
+    if !has_toml_section(&existing, &["mcp_servers", "notes"]) {
+        return Ok(false);
+    }
+    let existing_cmd = extract_toml_section_command(&existing, &["mcp_servers", "notes"]);
+    if !existing_cmd
+        .as_deref()
+        .map(is_notes_mcp_command)
+        .unwrap_or(false)
+    {
+        let found = existing_cmd.as_deref().unwrap_or("<unknown>");
+        return Err(io::Error::other(format!(
+            "Refusing to remove existing [mcp_servers.notes] in {} because it belongs to another command ({found})",
+            path.display()
+        )));
+    }
+    let (cleaned, removed) = remove_toml_section(&existing, &["mcp_servers", "notes"]);
     if !removed {
         return Ok(false);
     }
@@ -266,7 +352,39 @@ fn uninstall_codex_toml(path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-fn remove_toml_section(content: &str, section_name: &str) -> (String, bool) {
+fn has_toml_section(content: &str, target: &[&str]) -> bool {
+    content
+        .lines()
+        .any(|line| is_toml_section_header(line, target))
+}
+
+fn extract_toml_section_command(content: &str, target: &[&str]) -> Option<String> {
+    let mut in_section = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            if !trimmed.starts_with("[[") && is_toml_section_header(trimmed, target) {
+                in_section = true;
+                continue;
+            }
+            if in_section {
+                in_section = false;
+            }
+            continue;
+        }
+        if !in_section || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=')
+            && parse_toml_key_path(key.trim()).as_deref() == Some(&["command".to_string()])
+        {
+            return parse_toml_string_value(val.trim());
+        }
+    }
+    None
+}
+
+fn remove_toml_section(content: &str, target: &[&str]) -> (String, bool) {
     let mut out = Vec::new();
     let mut skipping = false;
     let mut removed = false;
@@ -274,7 +392,7 @@ fn remove_toml_section(content: &str, section_name: &str) -> (String, bool) {
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
-            if is_toml_section_header(trimmed, section_name) {
+            if is_toml_section_header(trimmed, target) {
                 skipping = true;
                 removed = true;
                 continue;
@@ -297,17 +415,127 @@ fn remove_toml_section(content: &str, section_name: &str) -> (String, bool) {
     (joined, removed)
 }
 
-fn is_toml_section_header(line: &str, section_name: &str) -> bool {
+fn is_toml_section_header(line: &str, target: &[&str]) -> bool {
     let trimmed = line.trim();
     let Some(rest) = trimmed.strip_prefix('[') else {
         return false;
     };
-    let Some(end) = rest.find(']') else {
+    if rest.starts_with('[') {
+        return false;
+    }
+    let Some((header, trailing)) = split_toml_table_header(rest) else {
         return false;
     };
-    let header = rest[..end].trim();
-    let trailing = rest[end + 1..].trim();
-    header == section_name && (trailing.is_empty() || trailing.starts_with('#'))
+    let trailing = trailing.trim();
+    if !trailing.is_empty() && !trailing.starts_with('#') {
+        return false;
+    }
+    let Some(segments) = parse_toml_key_path(header) else {
+        return false;
+    };
+    segments.len() == target.len() && segments.iter().zip(target).all(|(a, b)| a == b)
+}
+
+fn split_toml_table_header(s: &str) -> Option<(&str, &str)> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ']' => return Some((&s[..idx], &s[idx + 1..])),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn parse_toml_key_path(raw: &str) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    loop {
+        s = s.trim_start();
+        if s.is_empty() {
+            return None;
+        }
+        let (seg, rest) = if let Some(after_quote) = s.strip_prefix('"') {
+            let mut end = None;
+            let mut escaped = false;
+            for (idx, ch) in after_quote.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    end = Some(idx);
+                    break;
+                }
+            }
+            let end = end?;
+            let quoted = &s[..=end + 1];
+            let unescaped: String = serde_json::from_str(quoted).ok()?;
+            (unescaped, &after_quote[end + 1..])
+        } else if let Some(after_quote) = s.strip_prefix('\'') {
+            let end = after_quote.find('\'')?;
+            (after_quote[..end].to_string(), &after_quote[end + 1..])
+        } else {
+            let end = s
+                .find(|c: char| c == '.' || c.is_whitespace())
+                .unwrap_or(s.len());
+            if end == 0 {
+                return None;
+            }
+            (s[..end].to_string(), &s[end..])
+        };
+        segments.push(seg);
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            return Some(segments);
+        }
+        s = rest.strip_prefix('.')?;
+    }
+}
+
+fn parse_toml_string_value(val: &str) -> Option<String> {
+    if let Some(after_quote) = val.strip_prefix('"') {
+        let mut end = None;
+        let mut escaped = false;
+        for (idx, ch) in after_quote.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                end = Some(idx);
+                break;
+            }
+        }
+        let end = end?;
+        serde_json::from_str(&val[..=end + 1]).ok()
+    } else if let Some(after_quote) = val.strip_prefix('\'') {
+        let end = after_quote.find('\'')?;
+        Some(after_quote[..end].to_string())
+    } else {
+        None
+    }
 }
 
 fn read_json_object(path: &Path) -> io::Result<Map<String, Value>> {

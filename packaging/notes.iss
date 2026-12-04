@@ -42,7 +42,6 @@ Name: "{userprograms}\Notes"; Filename: "{app}\notes.exe"; WorkingDir: "{app}"; 
 Type: files; Name: "{userprograms}\Notes.lnk"; Check: RemoveOldShortcut
 
 [Run]
-Filename: "{app}\notes-mcp.exe"; Parameters: "{code:GetMcpInstallArgs}"; Flags: runhidden waituntilterminated skipifsilent; Check: HasSelectedMcpClients
 Filename: "{app}\notes.exe"; Description: "Launch Notes"; Flags: postinstall nowait skipifsilent
 Filename: "{app}\notes.exe"; Parameters: "{code:GetNotesArgs}"; Flags: nowait skipifnotsilent; Check: ShouldRelaunch
 
@@ -69,16 +68,36 @@ begin
   Result := Clients;
 end;
 
-function HasSelectedMcpClients: Boolean;
-begin
-  Result := SelectedMcpClients <> '';
-end;
-
-function GetMcpInstallArgs(Param: String): String;
+function GetMcpInstallArgs: String;
 begin
   Result := '--install ' + SelectedMcpClients;
   if WizardIsTaskSelected('mcp_readonly') then
     Result := Result + ' --read-only';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  McpExe, Args, Clients: String;
+  ResultCode: Integer;
+begin
+  if (CurStep <> ssPostInstall) or WizardSilent then
+    Exit;
+  Clients := SelectedMcpClients;
+  if Clients = '' then
+    Exit;
+  McpExe := ExpandConstant('{app}\notes-mcp.exe');
+  Args := GetMcpInstallArgs;
+  if (not Exec(McpExe, Args, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)) or
+     (ResultCode <> 0) then
+  begin
+    MsgBox(
+      'Notes was installed, but MCP registration did not complete cleanly for one or more selected clients (' + Clients + ').' + #13#10 + #13#10 +
+      'Existing client configurations (including read/write settings) may still be active. Run the command below in PowerShell to inspect and retry:' + #13#10 +
+      '"' + McpExe + '" ' + Args,
+      mbError,
+      MB_OK
+    );
+  end;
 end;
 function ShouldRelaunch: Boolean;
 begin
