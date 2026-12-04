@@ -304,6 +304,7 @@ pub(crate) struct NotesApp {
     workspace: Workspace,
     return_to_tasks: Option<TaskEditorReturn>,
     task_view: TaskView,
+    confirm_clear_dropped: bool,
     task_selection: Option<usize>,
     tasks_focus: FocusHandle,
     task_input: Entity<InputState>,
@@ -470,6 +471,7 @@ impl NotesApp {
             workspace: Workspace::Notes,
             return_to_tasks: None,
             task_view: TaskView::AllOpen,
+            confirm_clear_dropped: false,
             task_selection: None,
             tasks_focus: cx.focus_handle(),
             task_input,
@@ -1873,6 +1875,9 @@ impl NotesApp {
         self.zen = false;
         self.return_to_tasks = None;
         self.task_view = view;
+        if !matches!(self.task_view, TaskView::Dropped) {
+            self.confirm_clear_dropped = false;
+        }
         self.update_task_placeholder(window, cx);
         self.focus_tasks(window, cx);
         cx.notify();
@@ -2152,6 +2157,25 @@ impl NotesApp {
         match result {
             Ok(()) => self.status = SharedString::default(),
             Err(err) => self.fail("Could not update task", err, cx),
+        }
+        self.task_selection = Some(row);
+        self.focus_tasks(window, cx);
+        self.reveal_task_selection();
+    }
+
+    fn delete_task_row(
+        &mut self,
+        row: usize,
+        target: TaskTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let TaskTarget { path, revision, marker } = target;
+        let result = self.store.delete_task(&path, &revision, marker);
+        self.update_task_note(&path, window, cx);
+        match result {
+            Ok(()) => self.status = SharedString::default(),
+            Err(err) => self.fail("Could not delete task", err, cx),
         }
         self.task_selection = Some(row);
         self.focus_tasks(window, cx);
@@ -2753,6 +2777,18 @@ impl NotesApp {
                         })),
                 );
             }
+            if matches!(self.task_view, TaskView::Dropped) {
+                let target = target.clone();
+                controls = controls.child(
+                    Button::new("Delete")
+                        .small()
+                        .ghost()
+                        .label("Delete")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.delete_task_row(i, target.clone(), window, cx)
+                        })),
+                );
+            }
             list = list.child(
                 h_flex()
                     .id(("task", i))
@@ -2837,6 +2873,38 @@ impl NotesApp {
                             this.edit_task_list(path.clone(), window, cx)
                         })),
                 );
+        }
+        if matches!(self.task_view, TaskView::Dropped) && !rows.is_empty() {
+            if self.confirm_clear_dropped {
+                header = header
+                    .child(Button::new("confirm-clear-dropped").small().ghost().label("Confirm clear")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            match this.store.purge_dropped_tasks() {
+                                Ok(_) => {
+                                    this.status = SharedString::default();
+                                }
+                                Err(err) => this.fail("Could not clear dropped tasks", err, cx),
+                            }
+                            if let Some(path) = this.current.clone() {
+                                this.update_task_note(&path, window, cx);
+                            } else {
+                                this.refresh_after_sync(cx);
+                            }
+                            this.confirm_clear_dropped = false;
+                            cx.notify();
+                        })))
+                    .child(Button::new("cancel-clear-dropped").small().ghost().label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_clear_dropped = false;
+                            cx.notify();
+                        })));
+            } else {
+                header = header.child(Button::new("clear-dropped").small().ghost().label("Clear dropped")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.confirm_clear_dropped = true;
+                        cx.notify();
+                    })));
+            }
         }
 
         h_flex()

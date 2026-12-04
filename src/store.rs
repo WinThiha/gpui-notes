@@ -635,6 +635,53 @@ impl Store {
         Ok((i, task))
     }
 
+    pub fn delete_task(
+        &mut self,
+        path: &Path,
+        revision: &[u8],
+        marker: Range<usize>,
+    ) -> io::Result<()> {
+        let (i, task_idx) = self.resolve_task(path, revision, marker.clone())?;
+        let line = self.notes[i].tasks[task_idx].line.clone();
+        let start = original_offset(revision, line.start).ok_or_else(stale_task)?;
+        let end = original_end_offset(revision, line.end).ok_or_else(stale_task)?;
+        let mut raw = revision.to_vec();
+        remove_line_range(&mut raw, start, end);
+        self.write_checked(i, path, revision, raw)
+    }
+
+    pub fn purge_dropped_tasks(&mut self) -> io::Result<usize> {
+        let mut count = 0;
+        let paths: Vec<_> = self.notes.iter()
+            .filter(|note| note.tasks.iter().any(|task| task.is_dropped()))
+            .map(|note| note.path.clone())
+            .collect();
+        for path in paths {
+            let Some(i) = self.notes.iter().position(|note| note.path == path) else {
+                continue;
+            };
+            let dropped: Vec<_> = self.notes[i]
+                .tasks
+                .iter()
+                .filter(|t| t.is_dropped())
+                .map(|t| t.line.clone())
+                .collect();
+            if dropped.is_empty() {
+                continue;
+            }
+            let revision = self.notes[i].revision.to_vec();
+            let mut raw = revision.clone();
+            for line in dropped.iter().rev() {
+                let start = original_offset(&revision, line.start).ok_or_else(stale_task)?;
+                let end = original_end_offset(&revision, line.end).ok_or_else(stale_task)?;
+                remove_line_range(&mut raw, start, end);
+            }
+            count += dropped.len();
+            self.write_checked(i, &path, &revision, raw)?;
+        }
+        Ok(count)
+    }
+
     pub fn toggle_task(
         &mut self,
         path: &Path,
@@ -1129,6 +1176,23 @@ fn heading_end(content: &str, title: &str) -> io::Result<usize> {
         .map_or(content.len(), |(_, _, offset)| {
             content[..offset].rfind('\n').map_or(0, |newline| newline + 1)
         }))
+}
+
+fn remove_line_range(raw: &mut Vec<u8>, mut start: usize, mut end: usize) {
+    if end < raw.len() {
+        if raw[end] == b'\r' {
+            end += 1;
+        }
+        if end < raw.len() && raw[end] == b'\n' {
+            end += 1;
+        }
+    } else if start > 0 && raw[start - 1] == b'\n' {
+        start -= 1;
+        if start > 0 && raw[start - 1] == b'\r' {
+            start -= 1;
+        }
+    }
+    raw.drain(start..end);
 }
 
 // Translate an editor offset through CRLF normalization and lossy UTF-8 decoding.
@@ -2015,6 +2079,55 @@ mod tests {
 
         let _ = fs::remove_dir(&inner_link);
         let _ = fs::remove_dir(&linked_root);
+        Ok(())
+    }
+
+    #[test]
+    fn delete_task_removes_single_line_and_rejects_stale_revision() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Tasks.md");
+        fs::write(&path, "- [-] First\r\n- [ ] Keep\r\n- [-] Middle\r\n- [-] Last")?;
+
+        let mut store = Store::open(dir.path().to_path_buf())?;
+        let rev0 = store.notes[0].revision.to_vec();
+        let middle_marker = store.notes[0].tasks[2].marker.clone();
+        store.delete_task(&path, &rev0, middle_marker.clone())?;
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            "- [-] First\r\n- [ ] Keep\r\n- [-] Last"
+        );
+
+        // Stale revision must fail.
+        assert!(store.delete_task(&path, &rev0, middle_marker).is_err());
+
+        // Delete first line.
+        let rev1 = store.notes[0].revision.to_vec();
+        let first_marker = store.notes[0].tasks[0].marker.clone();
+        store.delete_task(&path, &rev1, first_marker)?;
+        assert_eq!(fs::read_to_string(&path)?, "- [ ] Keep\r\n- [-] Last");
+
+        // Delete last line without trailing newline.
+        let rev2 = store.notes[0].revision.to_vec();
+        let last_marker = store.notes[0].tasks[1].marker.clone();
+        store.delete_task(&path, &rev2, last_marker)?;
+        assert_eq!(fs::read_to_string(&path)?, "- [ ] Keep");
+        Ok(())
+    }
+
+    #[test]
+    fn purge_dropped_tasks_removes_only_dropped_lines_across_notes() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("A.md");
+        let b = dir.path().join("B.md");
+        fs::write(&a, "- [ ] Open A\n- [-] Drop A1\n- [x] Done A\n- [-] Drop A2")?;
+        fs::write(&b, "- [-] Drop B1\r\n- [ ] Open B\r\n")?;
+
+        let mut store = Store::open(dir.path().to_path_buf())?;
+        let removed = store.purge_dropped_tasks()?;
+        assert_eq!(removed, 3);
+        assert_eq!(fs::read_to_string(&a)?, "- [ ] Open A\n- [x] Done A");
+        assert_eq!(fs::read_to_string(&b)?, "- [ ] Open B\r\n");
+        assert_eq!(store.purge_dropped_tasks()?, 0);
         Ok(())
     }
 }
