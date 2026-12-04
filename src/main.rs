@@ -133,16 +133,14 @@ impl TaskTarget {
 enum TaskView {
     List(PathBuf),
     AllOpen,
-    Snoozed,
     Completed,
     Dropped,
 }
 
 impl TaskView {
-    fn includes(&self, task: &NoteTask, today: SimpleDate) -> bool {
+    fn includes(&self, task: &NoteTask) -> bool {
         match self {
-            Self::List(_) | Self::AllOpen => task.is_active_open(today),
-            Self::Snoozed => task.is_deferred(today),
+            Self::List(_) | Self::AllOpen => task.is_open(),
             Self::Completed => task.is_done(),
             Self::Dropped => task.is_dropped(),
         }
@@ -156,7 +154,6 @@ impl TaskView {
         match self {
             Self::List(_) => "Task list",
             Self::AllOpen => "All Open",
-            Self::Snoozed => "Snoozed",
             Self::Completed => "Completed",
             Self::Dropped => "Dropped",
         }
@@ -171,7 +168,6 @@ enum TaskEditorReturn {
 #[derive(Clone, Copy)]
 enum TaskChange {
     Status(TaskStatus),
-    Defer(Option<SimpleDate>),
 }
 
 struct TaskSelection {
@@ -1783,20 +1779,17 @@ impl NotesApp {
 
     // ---- tasks workspace ----
 
-    fn task_count(&self, view: &TaskView, today: SimpleDate) -> usize {
+    fn task_count(&self, view: &TaskView) -> usize {
         self.store
             .notes
             .iter()
             .flat_map(|note| &note.tasks)
-            .filter(|task| view.includes(task, today))
+            .filter(|task| view.includes(task))
             .count()
     }
 
-    fn open_task_count(note: &Note, today: SimpleDate) -> usize {
-        note.tasks
-            .iter()
-            .filter(|task| task.is_active_open(today))
-            .count()
+    fn open_task_count(note: &Note) -> usize {
+        note.tasks.iter().filter(|task| task.is_open()).count()
     }
 
     fn task_list_age(note: &Note) -> Option<String> {
@@ -1812,7 +1805,7 @@ impl NotesApp {
         })
     }
 
-    fn task_rows(&self, today: SimpleDate) -> Vec<(&Note, &NoteTask)> {
+    fn task_rows(&self) -> Vec<(&Note, &NoteTask)> {
         let mut notes: Vec<_> = self
             .store
             .notes
@@ -1828,7 +1821,7 @@ impl NotesApp {
             .flat_map(|note| {
                 note.tasks
                     .iter()
-                    .filter(move |task| self.task_view.includes(task, today))
+                    .filter(move |task| self.task_view.includes(task))
                     .map(move |task| (note, task))
             })
             .collect()
@@ -1849,7 +1842,7 @@ impl NotesApp {
                     .map(|i| &self.store.notes[i])
                     .and_then(|note| selection.find(note).map(|marker| (&note.path, marker)))
                     .and_then(|(path, marker)| {
-                        self.task_rows(SimpleDate::today())
+                        self.task_rows()
                             .iter()
                             .position(|(note, task)| {
                                 &note.path == path && task.marker.start == marker
@@ -1896,7 +1889,7 @@ impl NotesApp {
     }
 
     fn focus_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.task_rows(SimpleDate::today()).len();
+        let count = self.task_rows().len();
         self.task_selection = self
             .task_selection
             .and_then(|i| count.checked_sub(1).map(|last| i.min(last)));
@@ -1907,7 +1900,7 @@ impl NotesApp {
         let Some(index) = self.task_selection else {
             return;
         };
-        let rows = self.task_rows(SimpleDate::today());
+        let rows = self.task_rows();
         let Some(prefix) = rows.get(..=index) else {
             return;
         };
@@ -2002,8 +1995,7 @@ impl NotesApp {
             return;
         }
         let key = event.keystroke.key.as_str();
-        let today = SimpleDate::today();
-        let rows = self.task_rows(today);
+        let rows = self.task_rows();
         if matches!(key, "up" | "down") && !modifiers.alt {
             let Some(last) = rows.len().checked_sub(1) else {
                 return;
@@ -2039,10 +2031,6 @@ impl NotesApp {
                     } else {
                         TaskStatus::Open
                     }),
-                    "s" if self.task_view == TaskView::Snoozed => TaskChange::Defer(None),
-                    "s" if self.task_view.can_reorder() => {
-                        TaskChange::Defer(Some(today.add_days(7)))
-                    }
                     "x" if self.task_view.can_reorder() => TaskChange::Status(TaskStatus::Dropped),
                     _ => return,
                 };
@@ -2071,7 +2059,7 @@ impl NotesApp {
             Ok(new_marker_start) => {
                 self.status = SharedString::default();
                 self.task_selection = self
-                    .task_rows(SimpleDate::today())
+                    .task_rows()
                     .iter()
                     .position(|(note, task)| {
                         note.path == target.path && task.marker.start == new_marker_start
@@ -2159,7 +2147,6 @@ impl NotesApp {
             TaskChange::Status(status) => {
                 self.store.set_task_status(&path, &revision, marker, status)
             }
-            TaskChange::Defer(date) => self.store.set_task_defer(&path, &revision, marker, date),
         };
         self.update_task_note(&path, window, cx);
         match result {
@@ -2348,7 +2335,7 @@ impl NotesApp {
                 .hover(|el| el.bg(cx.theme().list_hover))
                 .child(Icon::new(IconName::Check).small().text_color(muted))
                 .child(div().flex_1().child("Tasks"))
-                .child(div().text_xs().text_color(muted).child(self.task_count(&TaskView::AllOpen, SimpleDate::today()).to_string()))
+                .child(div().text_xs().text_color(muted).child(self.task_count(&TaskView::AllOpen).to_string()))
                 .on_click(cx.listener(|this, _, window, cx| this.show_tasks(window, cx))),
         );
         rows = rows.child(header("FOLDERS"));
@@ -2622,15 +2609,14 @@ impl NotesApp {
             .p_2();
         for view in [
             TaskView::AllOpen,
-            TaskView::Snoozed,
             TaskView::Completed,
             TaskView::Dropped,
         ] {
             let label = view.title();
-            let count = self.task_count(&view, today);
+            let count = self.task_count(&view);
             if count > 0
                 || self.task_view == view
-                || !matches!(view, TaskView::Snoozed | TaskView::Dropped)
+                || !matches!(view, TaskView::Dropped)
             {
                 rail = rail.child(self.task_view_row(
                     label.into(),
@@ -2652,7 +2638,7 @@ impl NotesApp {
         );
         for i in self.store.task_notes() {
             let note = &self.store.notes[i];
-            let count = Self::open_task_count(note, today);
+            let count = Self::open_task_count(note);
             rail = rail.child(self.task_view_row(
                 ("task-list", i).into(),
                 TaskView::List(note.path.clone()),
@@ -2663,7 +2649,7 @@ impl NotesApp {
             ));
         }
 
-        let rows = self.task_rows(today);
+        let rows = self.task_rows();
         let mut up = vec![None; rows.len()];
         let mut down = vec![None; rows.len()];
         if self.task_view.can_reorder() {
@@ -2738,28 +2724,10 @@ impl NotesApp {
             let changes = match &self.task_view {
                 TaskView::List(_) | TaskView::AllOpen => vec![
                     (
-                        "+1d",
-                        "Snooze for 1 day",
-                        TaskChange::Defer(Some(today.add_days(1))),
-                    ),
-                    (
-                        "+7d",
-                        "Snooze for 7 days (S)",
-                        TaskChange::Defer(Some(today.add_days(7))),
-                    ),
-                    (
                         "Drop",
                         "Drop task (X)",
                         TaskChange::Status(TaskStatus::Dropped),
                     ),
-                    (
-                        "Done",
-                        "Mark done (Space)",
-                        TaskChange::Status(TaskStatus::Done),
-                    ),
-                ],
-                TaskView::Snoozed => vec![
-                    ("Unsnooze", "Unsnooze task (S)", TaskChange::Defer(None)),
                     (
                         "Done",
                         "Mark done (Space)",
@@ -2821,12 +2789,7 @@ impl NotesApp {
                                             format!("Due {}", date.format()),
                                             if date < today { overdue } else { muted },
                                         )
-                                    }))
-                                    .when(self.task_view == TaskView::Snoozed, |el| {
-                                        el.children(task.defer.map(|date| {
-                                            pill(format!("Until {}", date.format()), muted)
-                                        }))
-                                    }),
+                                    })),
                             ),
                     )
                     .child(controls),
@@ -2925,7 +2888,6 @@ impl NotesApp {
                     .children(self.render_status(cx))
                     .when(rows.is_empty(), |el| {
                         let message = match self.task_view {
-                            TaskView::Snoozed => "No snoozed tasks.",
                             TaskView::Completed => "No completed tasks yet.",
                             TaskView::Dropped => "No dropped tasks.",
                             _ => "No open tasks.",

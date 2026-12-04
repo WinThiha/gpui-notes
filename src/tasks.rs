@@ -90,9 +90,7 @@ pub struct NoteTask {
     pub label: String,
     pub checked: bool,
     pub status: TaskStatus,
-    pub defer: Option<SimpleDate>,
     pub due: Option<SimpleDate>,
-    pub(crate) defer_tokens: Vec<Range<usize>>,
     pub marker: Range<usize>,
     pub line: Range<usize>,
     pub item: Range<usize>,
@@ -112,14 +110,6 @@ impl NoteTask {
 
     pub fn is_dropped(&self) -> bool {
         self.status == TaskStatus::Dropped
-    }
-
-    pub fn is_deferred(&self, today: SimpleDate) -> bool {
-        self.is_open() && self.defer.is_some_and(|date| date > today)
-    }
-
-    pub fn is_active_open(&self, today: SimpleDate) -> bool {
-        self.is_open() && !self.is_deferred(today)
     }
 }
 
@@ -258,7 +248,7 @@ fn collect(
                 (None, raw_start)
             };
 
-            let (label, defer, due, defer_tokens) = task_label(
+            let (label, due) = task_label(
                 paragraph,
                 text,
                 marker.end,
@@ -269,9 +259,7 @@ fn collect(
                 label,
                 checked: status == TaskStatus::Done,
                 status,
-                defer,
                 due,
-                defer_tokens,
                 marker,
                 line: line_start..line_end,
                 item: item_start..item_end,
@@ -344,16 +332,9 @@ fn task_label(
     tail_start: usize,
     line_end: usize,
     strip_marker: bool,
-) -> (
-    String,
-    Option<SimpleDate>,
-    Option<SimpleDate>,
-    Vec<Range<usize>>,
-) {
+) -> (String, Option<SimpleDate>) {
     let mut label_buf = String::new();
-    let mut defer = None;
     let mut due = None;
-    let mut defer_tokens = Vec::new();
     let mut stripped_marker = !strip_marker;
 
     if let Some(children) = paragraph.children() {
@@ -378,18 +359,7 @@ fn task_label(
                     };
                     for part in first_line.split_inclusive(char::is_whitespace) {
                         let word = part.trim_end();
-                        if let Some(date) = date_token(word, "defer")
-                            && let Some(range) = find_raw_date_token(
-                                source, raw_cursor, raw_end, tail_start, line_end, word,
-                            )
-                        {
-                            defer.get_or_insert(date);
-                            raw_cursor = range.end;
-                            defer_tokens.push(range);
-                            if part.len() > word.len() {
-                                label_buf.push(' ');
-                            }
-                        } else if let Some(date) = date_token(word, "due")
+                        if let Some(date) = date_token(word, "due")
                             && let Some(range) = find_raw_date_token(
                                 source, raw_cursor, raw_end, tail_start, line_end, word,
                             )
@@ -421,7 +391,7 @@ fn task_label(
     } else {
         label
     };
-    (label, defer, due, defer_tokens)
+    (label, due)
 }
 
 fn append_task_text(node: &Node, text: &mut String) {
@@ -446,7 +416,7 @@ mod tests {
 
     #[test]
     fn indexes_status_dates_and_source_ranges() {
-        let text = "> 1. [ ] Draft  DeFeR:2028-02-29 due:2028-03-02\n> 2. [x] Done\n> 3. [-]\tDropped\n> 4. [X] Finished\n> 5. [-]";
+        let text = "> 1. [ ] Draft  due:2028-03-02\n> 2. [x] Done\n> 3. [-]\tDropped\n> 4. [X] Finished\n> 5. [-]";
         let tasks = index(text);
         assert_eq!(tasks.len(), 5);
         assert_eq!(
@@ -465,10 +435,8 @@ mod tests {
         );
         let open = &tasks[0];
         assert_eq!(open.label, "Draft");
-        assert_eq!(open.defer, SimpleDate::parse("2028-02-29"));
         assert_eq!(open.due, SimpleDate::parse("2028-03-02"));
-        assert!(open.is_deferred(SimpleDate::parse("2028-02-28").unwrap()));
-        assert!(open.is_active_open(SimpleDate::parse("2028-02-29").unwrap()));
+        assert!(open.is_open());
         assert!(tasks[1].is_done());
         let dropped = &tasks[2];
         assert!(dropped.is_dropped());
@@ -485,46 +453,40 @@ mod tests {
     #[test]
     fn strips_only_valid_date_tokens_and_ignores_non_tasks() {
         let tasks = index(
-            "- [ ] due:2030-01-01\n- [-] defer:2026-02-29  DUE:2030-01-02 **Keep**\n- [-]joined\n\n`- [-] code`",
+            "- [ ] due:2030-01-01\n- [-] due:2026-02-29  DUE:2030-01-02 **Keep**\n- [-]joined\n\n`- [-] code`",
         );
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0].label, "Untitled task");
-        assert_eq!(tasks[1].label, "defer:2026-02-29 Keep");
+        assert_eq!(tasks[1].label, "due:2026-02-29 Keep");
         assert_eq!(tasks[1].due, SimpleDate::parse("2030-01-02"));
     }
 
     #[test]
     fn ignores_formatted_and_continuation_line_date_tokens() {
         let text = concat!(
-            "- [ ] Document `defer:2027-01-10` syntax\n",
-            "- [ ] **defer:2027-01-10** and _due:2027-01-12_\n",
-            "- [ ] Follow up with design team\n  defer:2027-01-10\n",
-            "- [ ] defer:2027-01-10`code`\n",
-            "- [ ] *Keep* defer:2027-01-15 due:2027-01-20\n",
+            "- [ ] Document `due:2027-01-10` syntax\n",
+            "- [ ] **due:2027-01-10** and _due:2027-01-12_\n",
+            "- [ ] Follow up with design team\n  due:2027-01-10\n",
+            "- [ ] due:2027-01-10`code`\n",
+            "- [ ] *Keep* due:2027-01-20\n",
         );
         let tasks = index(text);
         assert_eq!(tasks.len(), 5);
 
-        assert_eq!(tasks[0].label, "Document defer:2027-01-10 syntax");
-        assert_eq!(tasks[0].defer, None);
-        assert!(tasks[0].defer_tokens.is_empty());
+        assert_eq!(tasks[0].label, "Document due:2027-01-10 syntax");
+        assert_eq!(tasks[0].due, None);
 
-        assert_eq!(tasks[1].label, "defer:2027-01-10 and due:2027-01-12");
-        assert_eq!(tasks[1].defer, None);
+        assert_eq!(tasks[1].label, "due:2027-01-10 and due:2027-01-12");
         assert_eq!(tasks[1].due, None);
 
-        assert_eq!(tasks[2].label, "Follow up with design team defer:2027-01-10");
-        assert_eq!(tasks[2].defer, None);
-        assert!(tasks[2].defer_tokens.is_empty());
+        assert_eq!(tasks[2].label, "Follow up with design team due:2027-01-10");
+        assert_eq!(tasks[2].due, None);
 
-        assert_eq!(tasks[3].label, "defer:2027-01-10code");
-        assert_eq!(tasks[3].defer, None);
+        assert_eq!(tasks[3].label, "due:2027-01-10code");
+        assert_eq!(tasks[3].due, None);
 
         assert_eq!(tasks[4].label, "Keep");
-        assert_eq!(tasks[4].defer, SimpleDate::parse("2027-01-15"));
         assert_eq!(tasks[4].due, SimpleDate::parse("2027-01-20"));
-        assert_eq!(tasks[4].defer_tokens.len(), 1);
-        assert_eq!(&text[tasks[4].defer_tokens[0].clone()], "defer:2027-01-15");
     }
 
     #[test]
