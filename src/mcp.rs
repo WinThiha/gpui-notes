@@ -370,9 +370,11 @@ impl Server {
         let mut hits = Vec::new();
         let mut seen = BTreeSet::new();
         let exact = self.store.search_all(query);
-        let fuzzy_hits = fuzzy
-            .then(|| self.store.fuzzy_titles_all(query))
-            .unwrap_or_default();
+        let fuzzy_hits = if fuzzy {
+            self.store.fuzzy_titles_all(query)
+        } else {
+            Vec::new()
+        };
         for (i, snippet) in exact
             .into_iter()
             .map(|hit| (hit.index, hit.snippet))

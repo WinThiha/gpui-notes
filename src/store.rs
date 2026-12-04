@@ -612,6 +612,7 @@ impl Store {
         Ok(path)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_task(
         &mut self,
         path: &Path,
@@ -1670,8 +1671,9 @@ fn verify_open_file(file: &fs::File, _path: &Path, destination: &Path) -> io::Re
     if len == 0 {
         return Err(io::Error::last_os_error());
     }
-    if len >= size || is_link(&file.metadata()?)
-        || PathBuf::from(std::ffi::OsString::from_wide(&name[..len as usize])) != destination
+    if len >= size
+        || is_link(&file.metadata()?)
+        || std::ffi::OsString::from_wide(&name[..len as usize]) != destination.as_os_str()
     {
         return Err(invalid_input("Note path changed while opening."));
     }
