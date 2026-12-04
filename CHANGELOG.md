@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/WinThiha/gpui-notes/compare/v0.6.0...v0.7.0) (2026-12-04)
+
+
+### Features
+
+* unify tasks and notes into vault-wide tasks view ([#13](https://github.com/WinThiha/gpui-notes/issues/13)) ([7a56363](https://github.com/WinThiha/gpui-notes/commit/7a563631c0a5f32fd03bd4e530c3a520efe7c340))
+
 ## [0.6.0](https://github.com/WinThiha/gpui-notes/compare/v0.5.0...v0.6.0) (2026-12-04)
 
 
