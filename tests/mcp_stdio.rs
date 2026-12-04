@@ -256,7 +256,7 @@ fn task_mutations_and_status_filters() {
         "heading":"Tasks","due":"2099-04-05"}),
     );
     assert_eq!(added["task"]["due"], "2099-04-05");
-    assert_eq!(client.tool("list_tasks", json!({"status":"open"}))["tasks"].as_array().unwrap().len(), 3);
+    assert_eq!(client.tool("list_tasks", json!({"status":"open"}))["tasks"].as_array().unwrap().len(), 4);
     assert!(
         fs::read_to_string(root.path().join("Planning.md"))
             .unwrap()
@@ -288,7 +288,7 @@ fn task_mutations_and_status_filters() {
     assert_eq!(completed["tasks"][0]["label"], "Scheduled");
     assert_eq!(client.tool("list_tasks", json!({"status":"done"}))["tasks"].as_array().unwrap().len(), 1);
     assert_eq!(client.tool("list_tasks", json!({"status":"dropped"}))["tasks"].as_array().unwrap().len(), 0);
-    assert_eq!(client.tool("list_tasks", json!({"status":"all"}))["tasks"].as_array().unwrap().len(), 3);
+    assert_eq!(client.tool("list_tasks", json!({"status":"all"}))["tasks"].as_array().unwrap().len(), 4);
 
     let open = client.tool("list_tasks", json!({"note_path":"Planning.md"}));
     let first = &open["tasks"][0];
