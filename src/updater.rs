@@ -5,7 +5,9 @@
 //! `notes.exe`, swap the binary in place via NTFS rename, and relaunch with
 //! `--wait-pid` so the new instance waits for the old window to close.
 
-use std::ffi::{OsStr, OsString, c_void};
+#[cfg(test)]
+use std::ffi::OsStr;
+use std::ffi::{OsString, c_void};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -69,6 +71,7 @@ pub struct PreparedUpdate {
     pub install_kind: InstallKind,
 }
 
+#[cfg(test)]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CliArgs {
     pub wait_pid: Option<u32>,
@@ -76,6 +79,7 @@ pub struct CliArgs {
 }
 
 /// Parse command-line arguments, stripping the internal `--wait-pid <pid>` flag.
+#[cfg(test)]
 pub fn parse_cli_args<I, S>(args: I) -> CliArgs
 where
     I: IntoIterator<Item = S>,

@@ -4,16 +4,19 @@ mod edit;
 mod settings;
 mod settings_ui;
 mod shortcuts;
+#[expect(dead_code, reason = "the legacy title-only activation helper is kept for compatibility")]
 mod single;
 mod store;
 mod tasks;
+mod tray;
 mod updater;
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -22,16 +25,20 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::text::{TextView, TextViewState};
-use gpui_kit::component::{ActiveTheme, Icon, Selectable, Sizable, Theme, ThemeMode, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme, Icon, Selectable, Sizable, Theme, ThemeMode, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use edit::Edit;
-use settings::{Settings, ThemePreference};
+use settings::{CloseAction, RelaunchAction, Settings, ThemePreference, TraySettings};
 use settings_ui::{SettingsTab, ShortcutRecorder};
 use shortcuts::*;
 use store::{Note, SearchHit, Store};
-use tasks::NoteTask;
+use tasks::{NoteTask, SimpleDate, TaskStatus};
+use tray::{TrayCommand, TrayCommands, TrayHandle, WindowController};
 use updater::{CheckOutcome, UpdateInfo};
 
 // Folder icons and the like that the default icon set does not embed.
@@ -81,6 +88,7 @@ enum Overlay {
     None,
     Switcher,
     NewFolder,
+    NewTaskList,
     GoToLine,
     /// Folder pickers for moving / copying `overlay_note`.
     MoveTo,
@@ -119,6 +127,51 @@ impl TaskTarget {
             marker,
         }
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum TaskView {
+    List(PathBuf),
+    AllOpen,
+    Snoozed,
+    Completed,
+    Dropped,
+}
+
+impl TaskView {
+    fn includes(&self, task: &NoteTask, today: SimpleDate) -> bool {
+        match self {
+            Self::List(_) | Self::AllOpen => task.is_active_open(today),
+            Self::Snoozed => task.is_deferred(today),
+            Self::Completed => task.is_done(),
+            Self::Dropped => task.is_dropped(),
+        }
+    }
+
+    fn can_reorder(&self) -> bool {
+        matches!(self, Self::List(_) | Self::AllOpen)
+    }
+
+    fn title(&self) -> &'static str {
+        match self {
+            Self::List(_) => "Task list",
+            Self::AllOpen => "All Open",
+            Self::Snoozed => "Snoozed",
+            Self::Completed => "Completed",
+            Self::Dropped => "Dropped",
+        }
+    }
+}
+
+enum TaskEditorReturn {
+    List,
+    Task(TaskSelection),
+}
+
+#[derive(Clone, Copy)]
+enum TaskChange {
+    Status(TaskStatus),
+    Defer(Option<SimpleDate>),
 }
 
 struct TaskSelection {
@@ -176,6 +229,19 @@ struct Preview {
     source: String,
 }
 
+pub(crate) struct Desktop {
+    pub(crate) no_tray: bool,
+    allow_quit: bool,
+    tray: TrayHandle,
+    controller: Arc<WindowController>,
+}
+
+enum TrayWindowAction {
+    Hide,
+    Show,
+    None,
+}
+
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -223,6 +289,8 @@ pub(crate) struct NotesApp {
     dirty: bool,
     save_task: Option<Task<()>>,
     status: SharedString,
+    pub(crate) desktop: Desktop,
+    _tray_commands: Task<()>,
 
     pub(crate) show_sidebar: bool,
     pub(crate) show_list: bool,
@@ -231,12 +299,11 @@ pub(crate) struct NotesApp {
     /// Show the rendered Markdown instead of the editor.
     preview: Option<Preview>,
     workspace: Workspace,
-    return_to_tasks: Option<TaskSelection>,
-    tasks_completed: bool,
+    return_to_tasks: Option<TaskEditorReturn>,
+    task_view: TaskView,
     task_selection: Option<usize>,
-    departing_tasks: Vec<(PathBuf, usize, Instant)>,
     tasks_focus: FocusHandle,
-    task_filter_focus: FocusHandle,
+    task_input: Entity<InputState>,
     tasks_scroll: ScrollHandle,
 
     search: Entity<InputState>,
@@ -268,6 +335,8 @@ impl NotesApp {
         settings_path: Option<PathBuf>,
         settings_warning: Option<String>,
         keymap: KeymapTracker,
+        desktop: Desktop,
+        commands: Arc<TrayCommands>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -285,6 +354,7 @@ impl NotesApp {
         let shortcut_filter = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter shortcuts by action or key…")
         });
+        let task_input = cx.new(|cx| InputState::new(window, cx));
 
         let editor_sub = cx.subscribe_in(&editor, window, Self::on_editor_event);
         let weak_app = cx.weak_entity();
@@ -318,8 +388,45 @@ impl NotesApp {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(&task_input, window, Self::on_task_input),
             cx.observe_window_activation(window, Self::on_activation),
         ];
+        let controller = desktop.controller.clone();
+        let tray_commands = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let command = commands.recv().await;
+                let Ok(Ok(action)) = cx.update(|_, cx| {
+                    this.update(cx, |this, cx| this.handle_tray_command(command, cx))
+                }) else {
+                    break;
+                };
+                // ShowWindow can synchronously call GPUI's resize callbacks.
+                // Leave the app context available while Windows changes visibility.
+                match action {
+                    TrayWindowAction::Hide => controller.hide(),
+                    TrayWindowAction::Show => {
+                        controller.show();
+                        let _ = cx.update(|window, cx| {
+                            window.activate_window();
+                            this.update(cx, |this, cx| match command {
+                                TrayCommand::NewNote => {
+                                    this.close_overlay(window, cx);
+                                    this.new_note(window, cx);
+                                }
+                                TrayCommand::OpenSettings => {
+                                    this.open_settings(window, cx);
+                                }
+                                _ => cx.notify(),
+                            })
+                        });
+                    }
+                    TrayWindowAction::None => {}
+                }
+                if matches!(command, TrayCommand::Quit) {
+                    break;
+                }
+            }
+        });
 
         let (show_sidebar, show_list) = if settings.general.restore_panel_state {
             (settings.general.show_sidebar, settings.general.show_list)
@@ -348,17 +455,18 @@ impl NotesApp {
             dirty: false,
             save_task: None,
             status: settings_warning.map(Into::into).unwrap_or_default(),
+            desktop,
+            _tray_commands: tray_commands,
             show_sidebar,
             show_list,
             zen: false,
             preview: None,
             workspace: Workspace::Notes,
             return_to_tasks: None,
-            tasks_completed: false,
+            task_view: TaskView::AllOpen,
             task_selection: None,
-            departing_tasks: Vec::new(),
             tasks_focus: cx.focus_handle(),
-            task_filter_focus: cx.focus_handle(),
+            task_input,
             tasks_scroll: ScrollHandle::new(),
             search,
             title,
@@ -387,6 +495,7 @@ impl NotesApp {
     }
 
     pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
+        self.apply_tray_settings();
         let Some(path) = self.settings_path.as_deref() else {
             return;
         };
@@ -395,6 +504,13 @@ impl NotesApp {
         } else {
             self.status = SharedString::default();
         }
+    }
+
+    pub(crate) fn apply_tray_settings(&self) {
+        self.desktop.tray.set_settings(self.settings.tray);
+        self.desktop
+            .tray
+            .set_icon_visible(effective_tray(self.settings.tray, self.desktop.no_tray));
     }
 
     pub(crate) fn persist_panel_state(&mut self, cx: &mut Context<Self>) {
@@ -508,7 +624,6 @@ impl NotesApp {
         self.filter = Filter::All;
         self.return_to_tasks = None;
         self.task_selection = None;
-        self.departing_tasks.clear();
         self.editor.update(cx, |s, cx| s.set_value("", window, cx));
         window.set_window_title(&format!("Notes — {}", self.store.root.display()));
         self.refresh(cx);
@@ -578,7 +693,7 @@ impl NotesApp {
                         return;
                     }
                     match updater::apply_and_relaunch(&prepared, notes_arg.as_deref()) {
-                        Ok(()) => cx.quit(),
+                        Ok(()) => this.quit(cx),
                         Err(err) => {
                             this.update_state = UpdateState::Error(err);
                             cx.notify();
@@ -592,6 +707,88 @@ impl NotesApp {
             })
             .ok();
         }));
+    }
+
+    fn should_close(&mut self, cx: &mut Context<Self>) -> bool {
+        self.flush_save(cx);
+        if !self.desktop.allow_quit
+            && effective_tray(self.settings.tray, self.desktop.no_tray)
+            && self.settings.tray.close_action == CloseAction::Tray
+        {
+            let controller = self.desktop.controller.clone();
+            cx.foreground_executor()
+                .spawn(async move { controller.hide() })
+                .detach();
+            false
+        } else {
+            self.desktop.tray.shutdown();
+            true
+        }
+    }
+
+    fn quit(&mut self, cx: &mut Context<Self>) {
+        self.flush_save(cx);
+        self.desktop.allow_quit = true;
+        self.desktop.tray.shutdown();
+        cx.quit();
+    }
+
+    fn handle_tray_command(
+        &mut self,
+        command: TrayCommand,
+        cx: &mut Context<Self>,
+    ) -> TrayWindowAction {
+        let controller = &self.desktop.controller;
+        let tray_enabled = effective_tray(self.settings.tray, self.desktop.no_tray);
+        match command {
+            TrayCommand::Quit => {
+                self.quit(cx);
+                TrayWindowAction::None
+            }
+            TrayCommand::ToggleStartup => {
+                self.set_startup_enabled(!settings::is_startup_enabled(), cx);
+                TrayWindowAction::None
+            }
+            TrayCommand::MinimizeToTray => {
+                if controller.has_modal_popup() {
+                    TrayWindowAction::None
+                } else {
+                    self.flush_save(cx);
+                    TrayWindowAction::Hide
+                }
+            }
+            TrayCommand::ToggleFromTray if tray_enabled && controller.is_visible() => {
+                if controller.has_modal_popup() {
+                    TrayWindowAction::None
+                } else {
+                    self.flush_save(cx);
+                    TrayWindowAction::Hide
+                }
+            }
+            TrayCommand::Activate
+                if tray_enabled
+                    && self.settings.tray.relaunch_action == RelaunchAction::Toggle
+                    && controller.is_visible()
+                    && controller.is_focused() =>
+            {
+                if controller.has_modal_popup() {
+                    TrayWindowAction::None
+                } else {
+                    self.flush_save(cx);
+                    TrayWindowAction::Hide
+                }
+            }
+            _ => TrayWindowAction::Show,
+        }
+    }
+
+    pub(crate) fn set_startup_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if let Err(err) = settings::set_startup_enabled(enabled) {
+            self.fail("Could not update startup", err, cx);
+        } else {
+            self.status = SharedString::default();
+            cx.notify();
+        }
     }
 
     /// Recompute everything derived from the store: sidebar and note list.
@@ -706,6 +903,7 @@ impl NotesApp {
             return;
         }
         self.current = None;
+        self.return_to_tasks = None;
         self.preview = None;
         self.dirty = false;
         self.editor.update(cx, |s, cx| s.set_value("", window, cx));
@@ -758,6 +956,10 @@ impl NotesApp {
         }
         match self.store.rename(&path, &new) {
             Ok(new_path) => {
+                if self.task_view == TaskView::List(path) {
+                    self.task_view = TaskView::List(new_path.clone());
+                    self.update_task_placeholder(window, cx);
+                }
                 self.current = Some(new_path);
                 self.status = SharedString::default();
             }
@@ -1075,6 +1277,7 @@ impl NotesApp {
         self.overlay = overlay;
         let placeholder = match overlay {
             Overlay::NewFolder => "New folder name  (use / for subfolders)",
+            Overlay::NewTaskList => "New task list name",
             Overlay::GoToLine => "Go to line number",
             Overlay::MoveTo => "Move to folder…",
             Overlay::CopyTo => "Copy to folder…",
@@ -1098,13 +1301,13 @@ impl NotesApp {
                 // Notes containing the words first (title matches lead), each
                 // with its matching line; then looser fuzzy title matches.
                 if !query.trim().is_empty() {
-                    for hit in self.store.search(&query, None, None) {
+                    for hit in self.store.search_all(&query) {
                         self.overlay_items.push(hit.index);
                         self.overlay_snips.push(hit.snippet);
                     }
                 }
                 let listed: HashSet<usize> = self.overlay_items.iter().copied().collect();
-                for index in self.store.fuzzy_titles(&query) {
+                for index in self.store.fuzzy_titles_all(&query) {
                     if !listed.contains(&index) {
                         self.overlay_items.push(index);
                         self.overlay_snips.push(String::new());
@@ -1147,6 +1350,10 @@ impl NotesApp {
                     // A row with a snippet matched in the text: jump to the match.
                     if self.overlay_snips.get(self.overlay_sel).is_some_and(|s| !s.is_empty()) {
                         self.open_hit(path, typed, window, cx);
+                    } else if self.store.notes[i].is_task_note() {
+                        if self.flush_save(cx) {
+                            self.open_task_view(TaskView::List(path), window, cx);
+                        }
                     } else {
                         self.open_note(path, window, cx);
                     }
@@ -1165,6 +1372,16 @@ impl NotesApp {
             Overlay::RenameFolder => {
                 let folder = std::mem::take(&mut self.overlay_folder);
                 self.rename_folder_to(folder, typed, cx);
+            }
+            Overlay::NewTaskList => {
+                match self.store.create_task_list(&typed) {
+                    Ok(path) => {
+                        self.status = SharedString::default();
+                        self.refresh(cx);
+                        self.open_task_view(TaskView::List(path), window, cx);
+                    }
+                    Err(err) => self.fail("Could not create task list", err, cx),
+                }
             }
             Overlay::NewFolder => {
                 let folder = match &self.filter {
@@ -1296,38 +1513,56 @@ impl NotesApp {
 
     // ---- tasks workspace ----
 
-    fn task_count(&self, completed: bool) -> usize {
-        self.store.notes.iter().flat_map(|note| &note.tasks)
-            .filter(|task| task.checked == completed).count()
-    }
-
-    fn departure(&self, path: &Path, marker: usize) -> Option<Instant> {
-        self.departing_tasks.iter().find(|(p, m, _)| p == path && *m == marker)
-            .map(|(_, _, started)| *started)
-    }
-
-    fn departing_set(&self) -> HashSet<(&Path, usize)> {
-        self.departing_tasks
+    fn task_count(&self, view: &TaskView, today: SimpleDate) -> usize {
+        self.store
+            .notes
             .iter()
-            .map(|(p, m, _)| (p.as_path(), *m))
-            .collect()
+            .filter(|note| note.is_task_note())
+            .flat_map(|note| &note.tasks)
+            .filter(|task| view.includes(task, today))
+            .count()
     }
 
-    fn task_rows(&self) -> Vec<(&Note, &NoteTask)> {
-        let completed = self.tasks_completed;
-        let departing = self.departing_set();
-        let departing = &departing;
-        let mut notes: Vec<_> = self.store.notes.iter().collect();
+    fn open_task_count(note: &Note, today: SimpleDate) -> usize {
+        note.tasks
+            .iter()
+            .filter(|task| task.is_active_open(today))
+            .count()
+    }
+
+    fn task_list_age(note: &Note) -> Option<String> {
+        let elapsed = note.modified.elapsed().ok()?;
+        let days = elapsed.as_secs() / 86_400;
+        if elapsed <= Duration::from_secs(14 * 86_400) {
+            return None;
+        }
+        Some(if days >= 30 {
+            format!("{}mo", days / 30)
+        } else {
+            format!("{}w", days / 7)
+        })
+    }
+
+    fn task_rows(&self, today: SimpleDate) -> Vec<(&Note, &NoteTask)> {
+        let mut notes: Vec<_> = self
+            .store
+            .notes
+            .iter()
+            .filter(|note| {
+                note.is_task_note()
+                    && match &self.task_view {
+                        TaskView::List(path) => note.path == *path,
+                        _ => true,
+                    }
+            })
+            .collect();
         notes.sort_by(|a, b| (&a.title, &a.folder, &a.path).cmp(&(&b.title, &b.folder, &b.path)));
         notes
             .into_iter()
-            .flat_map(move |note| {
+            .flat_map(|note| {
                 note.tasks
                     .iter()
-                    .filter(move |task| {
-                        task.checked == completed
-                            || departing.contains(&(note.path.as_path(), task.marker.start))
-                    })
+                    .filter(move |task| self.task_view.includes(task, today))
                     .map(move |task| (note, task))
             })
             .collect()
@@ -1337,67 +1572,103 @@ impl NotesApp {
         if !self.flush_save(cx) {
             return;
         }
-        let previous_selection = self.task_selection;
-        if let Some(selection) = self.return_to_tasks.take() {
+        if let Some(back) = self.return_to_tasks.take() {
             // The title's blur handler can run after this button's click handler.
             self.commit_title(window, cx);
-            let selected = self.current.as_deref()
-                .and_then(|path| self.store.index_of(path))
-                .map(|i| &self.store.notes[i])
-                .and_then(|note| selection.find(note).map(|marker| (&note.path, marker)))
-                .and_then(|(path, marker)| {
-                    self.task_rows().iter().position(|(note, task)| {
-                        &note.path == path && task.marker.start == marker
-                    })
-                });
-            self.task_selection = selected;
+            if let TaskEditorReturn::Task(selection) = back {
+                self.task_selection = self
+                    .current
+                    .as_deref()
+                    .and_then(|path| self.store.index_of(path))
+                    .map(|i| &self.store.notes[i])
+                    .and_then(|note| selection.find(note).map(|marker| (&note.path, marker)))
+                    .and_then(|(path, marker)| {
+                        self.task_rows(SimpleDate::today())
+                            .iter()
+                            .position(|(note, task)| {
+                                &note.path == path && task.marker.start == marker
+                            })
+                    });
+            }
         } else if self.workspace != Workspace::Tasks {
-            self.tasks_completed = false;
-            self.task_selection = None;
-            self.tasks_scroll = ScrollHandle::new();
+            let today = SimpleDate::today();
+            let notes = self.store.task_notes();
+            let inbox = notes.first().copied().filter(|&i| {
+                let note = &self.store.notes[i];
+                note.folder.eq_ignore_ascii_case("Tasks")
+                    && note.title.eq_ignore_ascii_case("Inbox")
+            });
+            let view = inbox
+                .or_else(|| {
+                    notes
+                        .into_iter()
+                        .find(|&i| Self::open_task_count(&self.store.notes[i], today) > 0)
+                })
+                .map_or(TaskView::AllOpen, |i| {
+                    TaskView::List(self.store.notes[i].path.clone())
+                });
+            self.open_task_view(view, window, cx);
+            return;
         }
         self.recorder = None;
         self.workspace = Workspace::Tasks;
         self.zen = false;
         self.focus_tasks(window, cx);
-        if self.task_selection != previous_selection {
-            self.reveal_task_selection();
-        }
+        self.reveal_task_selection();
         cx.notify();
+    }
+
+    fn open_task_view(&mut self, view: TaskView, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace != Workspace::Tasks || self.task_view != view {
+            self.task_selection = None;
+            self.tasks_scroll = ScrollHandle::new();
+            self.task_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.recorder = None;
+        self.workspace = Workspace::Tasks;
+        self.zen = false;
+        self.return_to_tasks = None;
+        self.task_view = view;
+        self.update_task_placeholder(window, cx);
+        self.focus_tasks(window, cx);
+        cx.notify();
+    }
+
+    fn update_task_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let TaskView::List(path) = &self.task_view
+            && let Some(i) = self.store.index_of(path)
+        {
+            let placeholder = format!("Add a task to {}…", self.store.notes[i].title);
+            self.task_input
+                .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+        }
     }
 
     fn focus_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.task_rows().len();
+        let count = self.task_rows(SimpleDate::today()).len();
         self.task_selection = self
             .task_selection
             .and_then(|i| count.checked_sub(1).map(|last| i.min(last)));
-        if self.task_selection.is_some() {
-            self.tasks_focus.focus(window, cx);
-        } else {
-            self.task_filter_focus.focus(window, cx);
-        }
-    }
-
-    fn set_task_filter(&mut self, completed: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tasks_completed != completed {
-            self.departing_tasks.clear();
-            self.tasks_completed = completed;
-            self.task_selection = None;
-            self.tasks_scroll = ScrollHandle::new();
-        }
-        self.focus_tasks(window, cx);
-        cx.notify();
+        self.tasks_focus.focus(window, cx);
     }
 
     fn reveal_task_selection(&self) {
         let Some(index) = self.task_selection else {
             return;
         };
-        let rows = self.task_rows();
-        let groups = 1 + rows[..=index]
-            .windows(2)
-            .filter(|pair| pair[0].0.path != pair[1].0.path)
-            .count();
+        let rows = self.task_rows(SimpleDate::today());
+        let Some(prefix) = rows.get(..=index) else {
+            return;
+        };
+        let groups = if matches!(self.task_view, TaskView::List(_)) {
+            0
+        } else {
+            1 + prefix
+                .windows(2)
+                .filter(|pair| pair[0].0.path != pair[1].0.path)
+                .count()
+        };
         self.tasks_scroll.scroll_to_item(index + groups);
     }
 
@@ -1407,88 +1678,148 @@ impl NotesApp {
         index: usize,
         move_down: bool,
     ) -> Option<usize> {
-        if self.tasks_completed {
+        if !self.task_view.can_reorder() {
             return None;
         }
         let (note, task) = *rows.get(index)?;
         let list_id = task.list_id?;
-        let departing = self.departing_set();
-        if departing.contains(&(note.path.as_path(), task.marker.start)) {
-            return None;
-        }
-        if move_down {
-            for (j, &(other_note, other_task)) in rows.iter().enumerate().skip(index + 1) {
-                if other_note.path != note.path {
-                    break;
-                }
-                if departing.contains(&(other_note.path.as_path(), other_task.marker.start)) {
-                    continue;
-                }
-                if other_task.list_id == Some(list_id) {
-                    return Some(j);
-                }
-            }
+        let mut offset = if move_down {
+            index.checked_add(1)
         } else {
-            for (j, &(other_note, other_task)) in rows[..index].iter().enumerate().rev() {
-                if other_note.path != note.path {
-                    break;
-                }
-                if departing.contains(&(other_note.path.as_path(), other_task.marker.start)) {
-                    continue;
-                }
-                if other_task.list_id == Some(list_id) {
-                    return Some(j);
-                }
+            index.checked_sub(1)
+        };
+        while let Some(j) = offset {
+            let (other_note, other_task) = *rows.get(j)?;
+            if other_note.path != note.path {
+                break;
             }
+            if other_task.list_id == Some(list_id) {
+                return Some(j);
+            }
+            offset = if move_down {
+                j.checked_add(1)
+            } else {
+                j.checked_sub(1)
+            };
         }
         None
     }
 
+    fn on_task_input(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace != Workspace::Tasks || !matches!(event, InputEvent::PressEnter { .. }) {
+            return;
+        }
+        let TaskView::List(path) = &self.task_view else {
+            return;
+        };
+        let path = path.clone();
+        let text = input.read(cx).value().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        match self.store.append_tasks(&path, &[text]) {
+            Ok(_) => {
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+                self.status = SharedString::default();
+            }
+            Err(err) => self.fail("Could not add task", err, cx),
+        }
+        self.update_task_note(&path, window, cx);
+    }
+
+    fn edit_task_list(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_note(path.clone(), window, cx);
+        if self.workspace == Workspace::Tasks || self.current.as_ref() != Some(&path) {
+            return;
+        }
+        self.preview = None;
+        self.return_to_tasks = Some(TaskEditorReturn::List);
+        self.focus_editor(window, cx);
+    }
+
+    fn send_to_tasks(&mut self, cx: &mut Context<Self>) {
+        let state = self.editor.read(cx);
+        let lines = edit::extract_task_lines(&state.value(), state.selected_range());
+        if lines.is_empty() {
+            self.status = "Select lines to send to Tasks".into();
+            cx.notify();
+            return;
+        }
+        if !self.flush_save(cx) {
+            return;
+        }
+        let result = self
+            .store
+            .ensure_inbox()
+            .and_then(|inbox| self.store.append_tasks(&inbox, &lines));
+        match result {
+            Ok(count) => self.status = format!("Sent {count} task(s) to Tasks/Inbox").into(),
+            Err(err) => self.fail("Could not send to Tasks", err, cx),
+        }
+        self.refresh(cx);
+    }
+
     fn on_task_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.task_rows();
-        let alt_only = event.keystroke.modifiers.alt
-            && !event.keystroke.modifiers.control
-            && !event.keystroke.modifiers.shift
-            && !event.keystroke.modifiers.platform;
-        match event.keystroke.key.as_str() {
-            "up" | "down" if alt_only && self.tasks_focus.is_focused(window) => {
-                let Some(i) = self.task_selection else { return };
-                let move_down = event.keystroke.key == "down";
-                let Some(partner) = self.task_swap_partner(&rows, i, move_down) else {
-                    cx.stop_propagation();
+        if !self.tasks_focus.is_focused(window) || self.overlay != Overlay::None {
+            return;
+        }
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.shift || modifiers.platform {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let today = SimpleDate::today();
+        let rows = self.task_rows(today);
+        if matches!(key, "up" | "down") && !modifiers.alt {
+            let Some(last) = rows.len().checked_sub(1) else {
+                return;
+            };
+            self.task_selection = Some(if key == "up" {
+                self.task_selection
+                    .map_or(last, |i| i.saturating_sub(1).min(last))
+            } else {
+                self.task_selection.map_or(0, |i| (i + 1).min(last))
+            });
+            self.reveal_task_selection();
+            cx.notify();
+        } else {
+            let Some(i) = self.task_selection else { return };
+            let Some(&(note, task)) = rows.get(i) else {
+                return;
+            };
+            let target = TaskTarget::new(note, task.marker.clone());
+            if modifiers.alt {
+                if !matches!(key, "up" | "down") {
                     return;
-                };
-                let (note, task) = rows[i];
-                let target = TaskTarget::new(note, task.marker.clone());
-                let partner_marker = rows[partner].1.marker.clone();
-                self.move_task_row(i, target, partner_marker, window, cx);
-            }
-            "up" | "down" if !rows.is_empty() => {
-                let last = rows.len() - 1;
-                self.task_selection = Some(if event.keystroke.key == "up" {
-                    self.task_selection
-                        .map_or(last, |i| i.saturating_sub(1).min(last))
-                } else {
-                    self.task_selection.map_or(0, |i| (i + 1).min(last))
-                });
-                self.focus_tasks(window, cx);
-                self.reveal_task_selection();
-                cx.notify();
-            }
-            "space" | "enter" if self.tasks_focus.is_focused(window) => {
-                let Some(i) = self.task_selection else { return };
-                let Some((note, task)) = rows.get(i) else {
-                    return;
-                };
-                let target = TaskTarget::new(note, task.marker.clone());
-                let checked = !task.checked;
-                if event.keystroke.key == "space" {
-                    self.toggle_task_row(i, target, checked, window, cx);
-                } else {
-                    self.open_task(i, target, window, cx);
                 }
+                if let Some(partner) = self.task_swap_partner(&rows, i, key == "down") {
+                    let marker = rows[partner].1.marker.clone();
+                    self.move_task_row(i, target, marker, window, cx);
+                }
+            } else if key == "enter" {
+                self.open_task(i, target, window, cx);
+            } else {
+                let change = match key {
+                    "space" => TaskChange::Status(if task.is_open() {
+                        TaskStatus::Done
+                    } else {
+                        TaskStatus::Open
+                    }),
+                    "s" if self.task_view == TaskView::Snoozed => TaskChange::Defer(None),
+                    "s" if self.task_view.can_reorder() => {
+                        TaskChange::Defer(Some(today.add_days(7)))
+                    }
+                    "x" if self.task_view.can_reorder() => TaskChange::Status(TaskStatus::Dropped),
+                    _ => return,
+                };
+                self.change_task_row(i, target, change, window, cx);
             }
-            _ => return,
         }
         cx.stop_propagation();
     }
@@ -1501,7 +1832,6 @@ impl NotesApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.departing_tasks.retain(|(p, _, _)| p != &target.path);
         let result = self.store.swap_tasks(
             &target.path,
             &target.revision,
@@ -1513,7 +1843,7 @@ impl NotesApp {
             Ok(new_marker_start) => {
                 self.status = SharedString::default();
                 self.task_selection = self
-                    .task_rows()
+                    .task_rows(SimpleDate::today())
                     .iter()
                     .position(|(note, task)| {
                         note.path == target.path && task.marker.start == new_marker_start
@@ -1561,8 +1891,11 @@ impl NotesApp {
             }),
         };
         self.open_note(target.path.clone(), window, cx);
+        if self.workspace == Workspace::Tasks || self.current.as_ref() != Some(&target.path) {
+            return;
+        }
         self.preview = None;
-        self.return_to_tasks = Some(selection);
+        self.return_to_tasks = Some(TaskEditorReturn::Task(selection));
         self.task_selection = Some(row);
         self.status = SharedString::default();
         self.focus_editor(window, cx);
@@ -1581,50 +1914,29 @@ impl NotesApp {
         });
     }
 
-    fn toggle_task_row(
+    fn change_task_row(
         &mut self,
         row: usize,
         target: TaskTarget,
-        checked: bool,
+        change: TaskChange,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let path = target.path.clone();
-        let marker = target.marker.start;
-        self.departing_tasks.retain(|(p, m, _)| p != &path || *m != marker);
-        if self.toggle_task(target, checked, window, cx) && checked != self.tasks_completed {
-            let started = Instant::now();
-            self.departing_tasks.push((path.clone(), marker, started));
-            cx.spawn_in(window, async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_millis(16)).await;
-                    let active = this.update_in(cx, |this, window, cx| {
-                        if this.departure(&path, marker) != Some(started) {
-                            return false;
-                        }
-                        cx.notify();
-                        if started.elapsed() < Duration::from_millis(300) {
-                            return true;
-                        }
-                        let removed = this.task_rows().iter().position(|(note, task)|
-                            note.path == path && task.marker.start == marker);
-                        this.departing_tasks.retain(|(p, m, _)| p != &path || *m != marker);
-                        if let (Some(row), Some(selected)) = (removed, this.task_selection) {
-                            let count = this.task_rows().len();
-                            this.task_selection = count.checked_sub(1).map(|last|
-                                (selected - usize::from(selected > row)).min(last));
-                            if this.workspace == Workspace::Tasks
-                                && this.tasks_focus.is_focused(window)
-                            {
-                                this.focus_tasks(window, cx);
-                                this.reveal_task_selection();
-                            }
-                        }
-                        false
-                    }).unwrap_or(false);
-                    if !active { break; }
-                }
-            }).detach();
+        let TaskTarget {
+            path,
+            revision,
+            marker,
+        } = target;
+        let result = match change {
+            TaskChange::Status(status) => {
+                self.store.set_task_status(&path, &revision, marker, status)
+            }
+            TaskChange::Defer(date) => self.store.set_task_defer(&path, &revision, marker, date),
+        };
+        self.update_task_note(&path, window, cx);
+        match result {
+            Ok(()) => self.status = SharedString::default(),
+            Err(err) => self.fail("Could not update task", err, cx),
         }
         self.task_selection = Some(row);
         self.focus_tasks(window, cx);
@@ -1783,7 +2095,7 @@ impl NotesApp {
             "all",
             IconName::Inbox,
             "All notes".to_string(),
-            Some(self.store.notes.len()),
+            Some(self.store.note_count()),
             0,
             Filter::All,
             cx,
@@ -1800,7 +2112,7 @@ impl NotesApp {
                 .hover(|el| el.bg(cx.theme().list_hover))
                 .child(Icon::new(IconName::Check).small().text_color(muted))
                 .child(div().flex_1().child("Tasks"))
-                .child(div().text_xs().text_color(muted).child(self.task_count(false).to_string()))
+                .child(div().text_xs().text_color(muted).child(self.task_count(&TaskView::AllOpen, SimpleDate::today()).to_string()))
                 .on_click(cx.listener(|this, _, window, cx| this.show_tasks(window, cx))),
         );
         rows = rows.child(header("FOLDERS"));
@@ -2018,41 +2330,114 @@ impl NotesApp {
         })
     }
 
+    fn task_view_row(
+        &self,
+        id: ElementId,
+        view: TaskView,
+        label: String,
+        count: usize,
+        age: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = cx.theme();
+        let (active, hover, muted) = (theme.list_active, theme.list_hover, theme.muted_foreground);
+        h_flex()
+            .id(id)
+            .w_full()
+            .h(px(30.))
+            .px_2()
+            .gap_2()
+            .rounded_md()
+            .cursor_pointer()
+            .when(self.task_view == view, |el| el.bg(active))
+            .hover(|el| el.bg(hover))
+            .on_click(
+                cx.listener(move |this, _, window, cx| {
+                    this.open_task_view(view.clone(), window, cx)
+                }),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .children(age.map(|age| div().text_xs().text_color(muted).child(age)))
+            .child(div().text_xs().text_color(muted).child(count.to_string()))
+    }
+
     fn render_tasks(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let (fg, muted, active, hover, border, header_bg, card_bg) = (
-            theme.foreground,
+        let (muted, active, hover, border, sidebar, overdue) = (
             theme.muted_foreground,
             theme.list_active,
             theme.list_hover,
             theme.border,
             theme.sidebar,
-            theme.background,
+            theme.danger,
         );
-        let rows = self.task_rows();
-        let departing: HashMap<(&Path, usize), Instant> = self
-            .departing_tasks
-            .iter()
-            .map(|(p, m, started)| ((p.as_path(), *m), *started))
-            .collect();
-        let mut up_partners = vec![None; rows.len()];
-        let mut down_partners = vec![None; rows.len()];
-        if !self.tasks_completed {
-            let mut last_in_list: HashMap<usize, usize> = HashMap::new();
-            let mut current_note: Option<&PathBuf> = None;
-            for (index, (note, task)) in rows.iter().enumerate() {
-                if current_note != Some(&note.path) {
-                    current_note = Some(&note.path);
-                    last_in_list.clear();
-                }
-                if departing.contains_key(&(note.path.as_path(), task.marker.start)) {
-                    continue;
-                }
-                if let Some(list_id) = task.list_id
-                    && let Some(prev) = last_in_list.insert(list_id, index)
+        let today = SimpleDate::today();
+        let list_note = match &self.task_view {
+            TaskView::List(path) => self.store.index_of(path).map(|i| &self.store.notes[i]),
+            _ => None,
+        };
+        let title = list_note.map_or(self.task_view.title(), |note| &note.title);
+        let mut rail = v_flex()
+            .id("task-views")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_1()
+            .p_2();
+        for view in [
+            TaskView::AllOpen,
+            TaskView::Snoozed,
+            TaskView::Completed,
+            TaskView::Dropped,
+        ] {
+            let label = view.title();
+            let count = self.task_count(&view, today);
+            if count > 0
+                || self.task_view == view
+                || !matches!(view, TaskView::Snoozed | TaskView::Dropped)
+            {
+                rail = rail.child(self.task_view_row(
+                    label.into(),
+                    view,
+                    label.to_owned(),
+                    count,
+                    None,
+                    cx,
+                ));
+            }
+        }
+        rail = rail.child(
+            div()
+                .px_2()
+                .pt_3()
+                .text_xs()
+                .text_color(muted)
+                .child("LISTS"),
+        );
+        for i in self.store.task_notes() {
+            let note = &self.store.notes[i];
+            let count = Self::open_task_count(note, today);
+            rail = rail.child(self.task_view_row(
+                ("task-list", i).into(),
+                TaskView::List(note.path.clone()),
+                note.title.clone(),
+                count,
+                (count > 0).then(|| Self::task_list_age(note)).flatten(),
+                cx,
+            ));
+        }
+
+        let rows = self.task_rows(today);
+        let mut up = vec![None; rows.len()];
+        let mut down = vec![None; rows.len()];
+        if self.task_view.can_reorder() {
+            let mut previous = HashMap::new();
+            for (i, (note, task)) in rows.iter().enumerate() {
+                if let Some(list) = task.list_id
+                    && let Some(j) = previous.insert((&note.path, list), i)
                 {
-                    up_partners[index] = Some(prev);
-                    down_partners[prev] = Some(index);
+                    up[i] = Some(j);
+                    down[j] = Some(i);
                 }
             }
         }
@@ -2063,284 +2448,194 @@ impl NotesApp {
             .overflow_y_scroll()
             .track_scroll(&self.tasks_scroll);
         let mut group = None;
-        let mut group_num: usize = 0;
-        for (index, (note, task)) in rows.iter().enumerate() {
-            if group != Some(&note.path) {
-                let is_first_group = group.is_none();
+        for (i, &(note, task)) in rows.iter().enumerate() {
+            if !matches!(self.task_view, TaskView::List(_)) && group != Some(&note.path) {
                 group = Some(&note.path);
-                group_num = 0;
-                let group_count = rows[index..]
-                    .iter()
-                    .take_while(|(n, _)| n.path == note.path)
-                    .count();
                 list = list.child(
-                    h_flex()
-                        .w_full()
-                        .justify_center()
+                    div()
                         .px_4()
-                        .pt(px(if is_first_group { 12. } else { 18. }))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .max_w(px(860.))
-                                .gap_2()
-                                .px_3()
-                                .py_2()
-                                .items_center()
-                                .bg(header_bg)
-                                .border_1()
-                                .border_color(border)
-                                .rounded_t(px(8.))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_sm()
-                                        .text_color(fg)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(note.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(format!("· {}", folder_label(&note.folder))),
-                                )
-                                .child(div().flex_1())
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .px_2()
-                                        .py(px(1.))
-                                        .rounded(px(10.))
-                                        .border_1()
-                                        .border_color(border)
-                                        .child(group_count.to_string()),
-                                ),
-                        ),
+                        .pt_3()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("{} · {}", note.title, note.folder)),
                 );
             }
-            group_num += 1;
-            let is_last_in_group = rows
-                .get(index + 1)
-                .is_none_or(|(next_note, _)| next_note.path != note.path);
-            let is_last_overall = index + 1 == rows.len();
-            let selected = self.task_selection == Some(index);
             let target = TaskTarget::new(note, task.marker.clone());
             let open_target = target.clone();
-            let next_checked = !task.checked;
-            let (label, action) = if task.checked {
-                ("Add back", "Add back to open tasks")
-            } else {
-                ("Done", "Mark task done")
-            };
-            let progress = departing
-                .get(&(note.path.as_path(), task.marker.start))
-                .map_or(0., |start| {
-                    ((start.elapsed().as_secs_f32() - 0.12) / 0.18).clamp(0., 1.)
-                });
-
-            let leading = if self.tasks_completed {
+            let pill = |label: String, color| {
                 div()
-                    .w(px(22.))
-                    .h(px(20.))
-                    .mt(px(2.))
-                    .rounded(px(5.))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
                     .border_1()
                     .border_color(border)
-                    .bg(header_bg)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .child(Icon::new(IconName::Check).small().text_color(muted))
-                    .into_any_element()
-            } else {
-                div()
-                    .min_w(px(22.))
-                    .h(px(20.))
-                    .mt(px(2.))
-                    .px_1()
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(if selected { fg } else { border })
-                    .bg(if selected { active } else { header_bg })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
                     .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if selected { fg } else { muted })
-                    .child(group_num.to_string())
-                    .into_any_element()
+                    .text_color(color)
+                    .child(label)
             };
-
-            let up_partner = up_partners[index];
-            let down_partner = down_partners[index];
-            let reorder_controls = (up_partner.is_some() || down_partner.is_some()).then(|| {
-                let up_el = if let Some(partner_idx) = up_partner {
-                    let move_target = target.clone();
-                    let partner_marker = rows[partner_idx].1.marker.clone();
-                    Button::new(("task-up", index))
-                        .xsmall()
+            let mut controls = h_flex().gap_1().flex_wrap().flex_shrink_0();
+            for (id, label, shortcut, partner) in [
+                ("move-up", "↑", "Move task up (Alt+Up)", up[i]),
+                ("move-down", "↓", "Move task down (Alt+Down)", down[i]),
+            ] {
+                if let Some(j) = partner {
+                    let target = target.clone();
+                    let marker = rows[j].1.marker.clone();
+                    controls = controls.child(
+                        Button::new(id)
+                            .small()
+                            .ghost()
+                            .label(label)
+                            .tooltip(shortcut)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.move_task_row(i, target.clone(), marker.clone(), window, cx)
+                            })),
+                    );
+                }
+            }
+            let changes = match &self.task_view {
+                TaskView::List(_) | TaskView::AllOpen => vec![
+                    (
+                        "+1d",
+                        "Snooze for 1 day",
+                        TaskChange::Defer(Some(today.add_days(1))),
+                    ),
+                    (
+                        "+7d",
+                        "Snooze for 7 days (S)",
+                        TaskChange::Defer(Some(today.add_days(7))),
+                    ),
+                    (
+                        "Drop",
+                        "Drop task (X)",
+                        TaskChange::Status(TaskStatus::Dropped),
+                    ),
+                    (
+                        "Done",
+                        "Mark done (Space)",
+                        TaskChange::Status(TaskStatus::Done),
+                    ),
+                ],
+                TaskView::Snoozed => vec![
+                    ("Unsnooze", "Unsnooze task (S)", TaskChange::Defer(None)),
+                    (
+                        "Done",
+                        "Mark done (Space)",
+                        TaskChange::Status(TaskStatus::Done),
+                    ),
+                ],
+                TaskView::Completed | TaskView::Dropped => vec![(
+                    "Add back",
+                    "Add back to open tasks (Space)",
+                    TaskChange::Status(TaskStatus::Open),
+                )],
+            };
+            for (label, tooltip, change) in changes {
+                let target = target.clone();
+                controls = controls.child(
+                    Button::new(label)
+                        .small()
                         .ghost()
-                        .w(px(24.))
-                        .label("↑")
-                        .tooltip("Move task up (Alt+Up)")
-                        .accessibility_label(format!("Move task up: {}", task.label))
-                        .tab_stop(false)
+                        .label(label)
+                        .tooltip(tooltip)
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.move_task_row(
-                                index,
-                                move_target.clone(),
-                                partner_marker.clone(),
-                                window,
-                                cx,
-                            )
-                        }))
-                        .into_any_element()
-                } else {
-                    div()
-                        .w(px(24.))
-                        .h(px(22.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .text_color(muted)
-                        .opacity(0.25)
-                        .child("↑")
-                        .into_any_element()
-                };
-                let down_el = if let Some(partner_idx) = down_partner {
-                    let move_target = target.clone();
-                    let partner_marker = rows[partner_idx].1.marker.clone();
-                    Button::new(("task-down", index))
-                        .xsmall()
-                        .ghost()
-                        .w(px(24.))
-                        .label("↓")
-                        .tooltip("Move task down (Alt+Down)")
-                        .accessibility_label(format!("Move task down: {}", task.label))
-                        .tab_stop(false)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.move_task_row(
-                                index,
-                                move_target.clone(),
-                                partner_marker.clone(),
-                                window,
-                                cx,
-                            )
-                        }))
-                        .into_any_element()
-                } else {
-                    div()
-                        .w(px(24.))
-                        .h(px(22.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .text_color(muted)
-                        .opacity(0.25)
-                        .child("↓")
-                        .into_any_element()
-                };
-                h_flex()
-                    .id(("task-reorder", index))
-                    .gap_1()
-                    .mt(px(2.))
-                    .items_center()
-                    .flex_shrink_0()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(up_el)
-                    .child(down_el)
-            });
-
+                            this.change_task_row(i, target.clone(), change, window, cx)
+                        })),
+                );
+            }
             list = list.child(
                 h_flex()
-                    .w_full()
-                    .justify_center()
+                    .id(("task", i))
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
                     .px_4()
-                    .when(is_last_overall, |el| el.pb(px(20.)))
+                    .py_2()
+                    .border_b_1()
+                    .border_color(border)
+                    .when(self.task_selection == Some(i), |el| el.bg(active))
+                    .hover(|el| el.bg(hover))
                     .child(
-                        h_flex()
-                            .id(("task-row", index))
-                            .relative()
+                        v_flex()
+                            .id("open-task")
+                            .flex_1()
+                            .min_w(px(150.))
+                            .gap_1()
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_task(index, open_target.clone(), window, cx)
+                                this.open_task(i, open_target.clone(), window, cx)
                             }))
-                            .w_full()
-                            .max_w(px(860.))
-                            .gap_3()
-                            .px_3()
-                            .py_2()
-                            .min_h(px(44.))
-                            .items_start()
-                            .bg(card_bg)
-                            .border_l_1()
-                            .border_r_1()
-                            .border_b_1()
-                            .border_color(border)
-                            .when(is_last_in_group, |el| el.rounded_b(px(8.)))
-                            .overflow_hidden()
-                            .opacity(1. - 0.8 * progress)
-                            .when(selected, |el| el.bg(active))
-                            .hover(move |el| el.bg(hover))
-                            .when(selected, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .top_0()
-                                        .bottom_0()
-                                        .w(px(3.))
-                                        .bg(fg)
-                                        .opacity(0.65),
-                                )
-                            })
-                            .child(leading)
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .pt(px(2.))
-                                    .when(self.tasks_completed, |el| el.text_color(muted))
+                                    .when(task.checked, |el| el.text_color(muted))
                                     .child(task.label.clone()),
                             )
-                            .children(reorder_controls)
                             .child(
-                                Button::new(("task-status", index))
-                                    .small()
-                                    .outline()
-                                    .rounded(px(14.))
-                                    .w(px(84.))
-                                    .flex_shrink_0()
-                                    .label(label)
-                                    .tooltip(action)
-                                    .accessibility_label(format!("{action}: {}", task.label))
-                                    .tab_stop(false)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_task_row(
-                                            index,
-                                            target.clone(),
-                                            next_checked,
-                                            window,
-                                            cx,
+                                h_flex()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .children(task.due.map(|date| {
+                                        pill(
+                                            format!("Due {}", date.format()),
+                                            if date < today { overdue } else { muted },
                                         )
-                                    })),
+                                    }))
+                                    .when(self.task_view == TaskView::Snoozed, |el| {
+                                        el.children(task.defer.map(|date| {
+                                            pill(format!("Until {}", date.format()), muted)
+                                        }))
+                                    }),
                             ),
-                    ),
+                    )
+                    .child(controls),
             );
         }
-        v_flex()
+
+        let mut header = h_flex()
+            .p_3()
+            .gap_2()
+            .child(
+                Button::new("tasks-toggle-sidebar")
+                    .small()
+                    .ghost()
+                    .icon(IconName::PanelLeft)
+                    .selected(self.show_sidebar)
+                    .tooltip("Folders panel (Ctrl+B)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_sidebar = !this.show_sidebar;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title.to_owned()),
+            );
+        if let Some(note) = list_note {
+            let path = note.path.clone();
+            header = header
+                .children(Self::task_list_age(note).map(|age| {
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("Edited {age} ago"))
+                }))
+                .child(
+                    Button::new("edit-task-list")
+                        .small()
+                        .ghost()
+                        .label("Edit Markdown")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.edit_task_list(path.clone(), window, cx)
+                        })),
+                );
+        }
+
+        h_flex()
             .id("tasks-pane")
             .flex_1()
             .min_w_0()
@@ -2348,89 +2643,65 @@ impl NotesApp {
             .track_focus(&self.tasks_focus)
             .on_key_down(cx.listener(Self::on_task_key))
             .child(
-                h_flex()
-                    .p_2()
-                    .gap_2()
-                    .border_b_1()
+                v_flex()
+                    .w(px(220.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .bg(sidebar)
+                    .border_r_1()
                     .border_color(border)
                     .child(
-                        Button::new("tasks-toggle-sidebar")
-                            .small()
-                            .ghost()
-                            .icon(IconName::PanelLeft)
-                            .selected(self.show_sidebar)
-                            .tooltip(self.tooltip("Folders panel", "toggle_sidebar"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_sidebar = !this.show_sidebar;
-                                this.persist_panel_state(cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("back-to-notes")
-                            .small()
-                            .ghost()
-                            .label("Back to Notes")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.workspace = Workspace::Notes;
-                                if this.current.is_some() && this.preview.is_none() {
-                                    this.focus_editor(window, cx);
-                                } else {
-                                    this.search.update(cx, |s, cx| s.focus(window, cx));
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Tasks"))
-                    .child(div().flex_1())
-                    .children([false, true].map(|completed| {
-                        let label = if completed { "Completed" } else { "Open" };
-                        let selected = self.tasks_completed == completed;
-                        Button::new(label)
-                            .small()
-                            .ghost()
-                            .selected(selected)
-                            .label(format!("{label}  {}", self.task_count(completed)))
-                            .when(selected, |el| el.track_focus(&self.task_filter_focus))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.set_task_filter(completed, window, cx)
-                            }))
-                    })),
-            )
-            .children(self.render_status(cx))
-            .when(rows.is_empty(), |el| {
-                let any_completed = self
-                    .store
-                    .notes
-                    .iter()
-                    .any(|note| note.tasks.iter().any(|task| task.checked));
-                let hint = if !self.tasks_completed && any_completed {
-                    "You're caught up."
-                } else if self.tasks_completed {
-                    "No completed tasks yet."
-                } else {
-                    "Select lines in a note and choose Make tasks."
-                };
-                el.child(
-                    v_flex()
-                        .p_4()
-                        .items_start()
-                        .gap_2()
-                        .child(div().text_color(muted).child(hint))
-                        .when(!self.tasks_completed && any_completed, |el| {
-                            el.child(
-                                Button::new("view-completed")
+                        h_flex()
+                            .p_2()
+                            .gap_1()
+                            .child(
+                                Button::new("new-task-list")
                                     .small()
                                     .ghost()
-                                    .label("View completed tasks")
+                                    .label("+ New list")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_task_filter(true, window, cx)
+                                        this.show_overlay(Overlay::NewTaskList, window, cx)
                                     })),
                             )
-                        }),
-                )
-            })
-            .child(list)
+                            .child(
+                                Button::new("back-to-notes")
+                                    .small()
+                                    .ghost()
+                                    .label("Back to Notes")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.workspace = Workspace::Notes;
+                                        if this.current.is_some() && this.preview.is_none() {
+                                            this.focus_editor(window, cx);
+                                        } else {
+                                            this.search.update(cx, |s, cx| s.focus(window, cx));
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(rail),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(header)
+                    .when(list_note.is_some(), |el| {
+                        el.child(div().px_4().pb_3().child(Input::new(&self.task_input)))
+                    })
+                    .children(self.render_status(cx))
+                    .when(rows.is_empty(), |el| {
+                        let message = match self.task_view {
+                            TaskView::Snoozed => "No snoozed tasks.",
+                            TaskView::Completed => "No completed tasks yet.",
+                            TaskView::Dropped => "No dropped tasks.",
+                            _ => "No open tasks.",
+                        };
+                        el.child(div().px_4().py_2().text_color(muted).child(message))
+                    })
+                    .child(list),
+            )
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2530,6 +2801,9 @@ impl NotesApp {
     /// Panel toggles, the note title and its actions.
     fn render_toolbar(&self, has_note: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let markdown = self.current.as_deref().is_some_and(is_markdown);
+        let is_task_note = self.current.as_deref()
+            .and_then(|path| self.store.index_of(path))
+            .is_some_and(|i| self.store.notes[i].is_task_note());
         h_flex()
             .p_2()
             .gap_2()
@@ -2579,6 +2853,19 @@ impl NotesApp {
                         .tooltip("Create a task from each selected line")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.edit_lines(edit::make_task, window, cx);
+                            this.focus_editor(window, cx);
+                        })),
+                )
+            })
+            .when(has_note && self.preview.is_none() && !is_task_note, |el| {
+                el.child(
+                    Button::new("send-to-tasks")
+                        .small()
+                        .ghost()
+                        .label("Send to Tasks")
+                        .tooltip("Copy selected lines to the Tasks Inbox")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.send_to_tasks(cx);
                             this.focus_editor(window, cx);
                         })),
                 )
@@ -2840,6 +3127,12 @@ impl NotesApp {
                         this.confirm_overlay(window, cx);
                     }))
                     .child(div().truncate().child(title))
+                    .when(self.overlay == Overlay::Switcher && self.store.notes[i].is_task_note(), |el| {
+                        el.child(
+                            div().flex_shrink_0().rounded_md().border_1().border_color(border)
+                                .px_1().text_xs().text_color(muted).child("Tasks"),
+                        )
+                    })
                     .child(div().truncate().text_xs().text_color(muted).child(detail)),
             );
         }
@@ -2924,6 +3217,10 @@ impl Render for NotesApp {
                 this.flush_save(cx);
             }))
             .on_action(cx.listener(|this, _: &CloseNote, window, cx| this.close_note(window, cx)))
+            .on_action(cx.listener(|this, _: &QuitApp, _, cx| this.quit(cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.show_sidebar = !this.show_sidebar || this.zen;
                 this.zen = false;
@@ -2996,27 +3293,122 @@ fn apply_theme_preference(pref: ThemePreference, window: &mut Window, cx: &mut A
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Args {
+    notes_dir: Option<PathBuf>,
+    wait_pid: Option<u32>,
+    minimized: bool,
+    no_tray: bool,
+    quit: bool,
+    quit_all: bool,
+}
+
+impl Args {
+    fn parse() -> std::result::Result<Self, String> {
+        Self::parse_from(std::env::args_os().skip(1))
+    }
+
+    fn parse_from(
+        args: impl IntoIterator<Item = impl Into<OsString>>,
+    ) -> std::result::Result<Self, String> {
+        let mut notes_dir = None;
+        let mut wait_pid = None;
+        let (mut minimized, mut no_tray, mut quit, mut quit_all) = (false, false, false, false);
+        let mut positional_only = false;
+        let mut iter = args.into_iter();
+        while let Some(arg) = iter.next() {
+            let arg = arg.into();
+            match (positional_only, arg.to_str()) {
+                (false, Some("--")) => positional_only = true,
+                (false, Some("--minimized")) => minimized = true,
+                (false, Some("--no-tray")) => no_tray = true,
+                (false, Some("--quit")) => quit = true,
+                (false, Some("--quit-all")) => quit_all = true,
+                (false, Some("--wait-pid")) => {
+                    let pid_arg = iter
+                        .next()
+                        .ok_or_else(|| "missing value for --wait-pid".to_string())?
+                        .into();
+                    let pid = pid_arg
+                        .to_str()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .ok_or_else(|| {
+                            format!("invalid --wait-pid value {}", pid_arg.to_string_lossy())
+                        })?;
+                    wait_pid = Some(pid);
+                }
+                (false, _) if arg.to_string_lossy().starts_with("--") => {
+                    return Err(format!("unknown option {}", arg.to_string_lossy()));
+                }
+                _ => {
+                    if notes_dir.replace(PathBuf::from(arg)).is_some() {
+                        return Err("expected at most one notes directory".into());
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            notes_dir,
+            wait_pid,
+            minimized,
+            no_tray,
+            quit,
+            quit_all,
+        })
+    }
+}
+
+pub(crate) fn effective_tray(settings: TraySettings, no_tray: bool) -> bool {
+    settings.tray_enabled && !no_tray
+}
+
 fn main() {
-    let cli = updater::parse_cli_args(std::env::args_os());
-    if let Some(pid) = cli.wait_pid {
+    let args = Args::parse().unwrap_or_else(|err| {
+        eprintln!(
+            "notes: {err}\nUsage: notes [--minimized] [--no-tray] [--quit] [--quit-all] [--] [NOTES_DIR]"
+        );
+        std::process::exit(2);
+    });
+    if let Some(pid) = args.wait_pid {
         updater::wait_for_pid_exit(pid);
     }
     updater::cleanup_after_update();
 
-    let loaded = settings::load();
-    let root = loaded.settings.effective_notes_dir(cli.notes_dir.as_deref());
-    let notes_arg = cli.notes_dir;
-    let title = format!("Notes — {}", root.display());
-    // Launching again (shortcut key, Start menu) shows the open window.
-    if single::focus_existing(&title) {
+    if args.quit_all {
+        single::quit_all();
         return;
     }
-    let store = Store::open(root.clone())
-        .unwrap_or_else(|e| panic!("cannot open notes folder {}: {e}", root.display()));
+
+    let loaded = settings::load();
+    let root = loaded.settings.effective_notes_dir(args.notes_dir.as_deref());
+    let notes_arg = args.notes_dir;
+    let title = format!("Notes — {}", root.display());
+    if args.quit {
+        single::quit_existing(&root, &title);
+        return;
+    }
+    let single::AcquireResult::Acquired(_instance_guard) =
+        single::acquire_or_activate(&root, &title, args.minimized)
+    else {
+        return;
+    };
 
     let settings = loaded.settings;
     let settings_path = loaded.path;
     let settings_warning = loaded.warning;
+    let icon_visible = effective_tray(settings.tray, args.no_tray);
+    let key = single::instance_key(&root);
+    let folder_name = (key != single::instance_key(&settings::default_notes_dir())).then(|| {
+        root.file_name()
+            .or_else(|| Path::new(&key).file_name())
+            .unwrap_or(root.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    });
+    let (tray, commands) = tray::start(key, folder_name.as_deref(), settings.tray, icon_visible)
+        .expect("failed to start the Windows tray and instance handler");
+    let store = Store::open(root.clone())
+        .unwrap_or_else(|e| panic!("cannot open notes folder {}: {e}", root.display()));
 
     // The bundled icon set is needed by the editor's find/replace panel.
     let app = gpui_kit::application().with_assets(AppAssets);
@@ -3027,6 +3419,8 @@ fn main() {
         keymap.apply(&settings, cx);
 
         let options = WindowOptions {
+            show: !args.minimized,
+            focus: !args.minimized,
             window_bounds: Some(WindowBounds::Maximized(Bounds::centered(
                 None,
                 size(px(1200.), px(760.)),
@@ -3039,9 +3433,32 @@ fn main() {
             ..Default::default()
         };
         let theme_pref = settings.appearance.theme;
-        gpui_kit::open_window(options, cx, |window, cx| {
+        gpui_kit::open_window(options, cx, move |window, cx| {
             apply_theme_preference(theme_pref, window, cx);
-            cx.new(|cx| {
+            let handle = window
+                .window_handle()
+                .expect("could not get the Notes window handle");
+            let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+                unreachable!("Notes requires a Win32 window");
+            };
+            let hwnd = handle.hwnd.get();
+            let controller = Arc::new(WindowController::new(hwnd));
+            tray.subclass_main_window(hwnd)
+                .expect("could not attach Notes window controls");
+            tray.set_main_hwnd(hwnd);
+            if args.minimized && !icon_visible {
+                let controller = controller.clone();
+                cx.foreground_executor()
+                    .spawn(async move { controller.show_minimized_on_taskbar() })
+                    .detach();
+            }
+            let desktop = Desktop {
+                no_tray: args.no_tray,
+                allow_quit: false,
+                tray,
+                controller,
+            };
+            let app = cx.new(|cx| {
                 NotesApp::new(
                     store,
                     notes_arg,
@@ -3049,12 +3466,86 @@ fn main() {
                     settings_path,
                     settings_warning,
                     keymap,
+                    desktop,
+                    commands,
                     window,
                     cx,
                 )
-            })
+            });
+            let app_weak = app.downgrade();
+            window.on_window_should_close(cx, move |_, cx| {
+                app_weak.update(cx, NotesApp::should_close).unwrap_or(true)
+            });
+            app
         })
         .expect("failed to open window");
         cx.on_window_closed(|cx, _| cx.quit()).detach();
     });
+}
+
+#[cfg(test)]
+mod args_tests {
+    use super::Args;
+    use std::path::PathBuf;
+
+    #[test]
+    fn defaults_to_no_explicit_notes_dir() {
+        let args = Args::parse_from(std::iter::empty::<&str>()).unwrap();
+        assert_eq!(args.notes_dir, None);
+        assert_eq!(args.wait_pid, None);
+        assert!(!args.minimized && !args.no_tray && !args.quit && !args.quit_all);
+    }
+
+    #[test]
+    fn accepts_every_flag_combination_and_flag_order() {
+        let flags = ["--minimized", "--no-tray", "--quit", "--quit-all"];
+        for combination in 0..(1 << flags.len()) {
+            let enabled = |index: usize| combination & (1 << index) != 0;
+            let selected = flags.into_iter().enumerate().filter_map(|(index, flag)| {
+                enabled(index).then_some(flag)
+            });
+            let expected = Args {
+                notes_dir: Some(PathBuf::from("My Notes")),
+                wait_pid: None,
+                minimized: enabled(0),
+                no_tray: enabled(1),
+                quit: enabled(2),
+                quit_all: enabled(3),
+            };
+            assert_eq!(
+                Args::parse_from(selected.clone().chain(["My Notes"])).unwrap(),
+                expected,
+            );
+            assert_eq!(
+                Args::parse_from(["My Notes"].into_iter().chain(selected.rev())).unwrap(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn parses_wait_pid_flag() {
+        let args = Args::parse_from(["--wait-pid", "4321", "My Notes"]).unwrap();
+        assert_eq!(args.wait_pid, Some(4321));
+        assert_eq!(args.notes_dir, Some(PathBuf::from("My Notes")));
+        assert!(Args::parse_from(["--wait-pid"]).is_err());
+        assert!(Args::parse_from(["--wait-pid", "abc"]).is_err());
+    }
+
+    #[test]
+    fn double_dash_makes_flags_positional() {
+        let args = Args::parse_from(["--minimized", "--", "--no-tray"]).unwrap();
+        assert_eq!(args.notes_dir, Some(PathBuf::from("--no-tray")));
+        assert!(args.minimized);
+        assert!(!args.no_tray);
+        assert_eq!(Args::parse_from(["--"]).unwrap().notes_dir, None);
+    }
+
+    #[test]
+    fn rejects_unknown_options_and_extra_directories() {
+        assert!(Args::parse_from(["--unknown"]).unwrap_err().contains("--unknown"));
+        assert!(Args::parse_from(["My Notes", "--unknown"]).unwrap_err().contains("--unknown"));
+        assert!(Args::parse_from(["one", "two"]).is_err());
+        assert!(Args::parse_from(["one", "--", "--no-tray"]).is_err());
+    }
 }

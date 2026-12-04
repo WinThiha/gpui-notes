@@ -9,7 +9,7 @@ Notes are ordinary `.md` and `.txt` files in a folder, so they stay readable in 
 You need Windows 10 or 11. Nothing else has to be installed first, and no administrator rights are needed.
 
 1. Download **Notes-Setup.exe** from the [latest release](https://github.com/WinThiha/gpui-notes/releases/latest) and open it.
-2. Select **Add a Start menu shortcut (Ctrl+Alt+N)** if you want the shortcut and hotkey. Both are off by default on a fresh install.
+2. Select **Add a Start menu shortcut (Ctrl+Alt+N)** if you want the shortcut and hotkey. Select **Start Notes minimized when Windows starts** to launch Notes when you sign in. Both options are off by default on a fresh install.
 3. Choose **Install**, then **Finish** to launch Notes. You can also open `%LOCALAPPDATA%\Programs\Notes\notes.exe` directly.
 
 Notes checks for new releases on startup (and via **Check updates** at the bottom of the sidebar). When an update is available, click **Update** to download, verify its SHA-256 checksum, and restart automatically — or close Notes and run the newer setup wizard manually. To uninstall, open Windows **Settings → Apps**, find **Notes**, and choose **Uninstall**. Your note files are kept.
@@ -23,7 +23,7 @@ For the portable version, download **notes.exe** from the same release and open 
 - **Ctrl+P** finds a note by its title or by any text inside it.
 - **Ctrl+O** brings in `.md` and `.txt` files you already have. You can also drag them from Explorer into the window.
 - Right-click a note or a folder to move, copy, rename or delete it.
-- With the Start menu shortcut enabled, pressing Ctrl+Alt+N while Notes is open brings its window to the front.
+- With the Start menu shortcut enabled, press **Ctrl+Alt+N** to open Notes or use the re-launch action you set in Settings.
 
 ### Options and removal
 
@@ -32,10 +32,25 @@ For a PowerShell installation, save and run [install.ps1](install.ps1). The scri
 | Command | What it does |
 |---|---|
 | `.\install.ps1 -Hotkey 'Ctrl+Alt+J'` | Use another shortcut key (`-Hotkey ''` for none) |
-| `.\install.ps1 -Uninstall` | Remove the app and its shortcut. Your notes are kept. |
+| `.\install.ps1 -Startup` | Start Notes minimized when Windows starts |
+| `.\install.ps1 -Uninstall` | Remove the app, its shortcut and its Windows startup entry. Your notes are kept. |
 | `.\install.ps1 -Build` | Build from the source folder and install that (see [Build](#build)) |
 
-To keep notes in a different folder, start the app with it: `notes.exe D:\MyNotes`. Any folder of `.md` / `.txt` files works.
+### Command line
+
+| Command | What it does |
+|---|---|
+| `notes.exe D:\MyNotes` | Open a different folder of `.md` / `.txt` files. Quote paths with spaces. |
+| `notes.exe --minimized` | Start Notes minimized |
+| `notes.exe --no-tray` | Start Notes with the tray disabled for this launch |
+| `notes.exe --quit` | Quit Notes for the selected folder |
+| `notes.exe --quit-all` | Quit all running Notes instances |
+
+## System tray and background mode
+
+Notes can stay in the background when you minimize or close its window. Click the tray icon to show Notes or use the click action you set in Settings. Right-click the tray icon for **Show/Hide**, **New Note**, **Settings**, **Start with Windows**, and **Quit**.
+
+Press **Ctrl+,** or select **Settings** in the sidebar to open the Settings dialog. You can configure tray mode, what Close (X) and Minimize (_) do, what clicking the tray icon does, what happens when you re-launch Notes with the shortcut, and whether Notes starts with Windows.
 
 ## Features
 
@@ -51,7 +66,7 @@ To keep notes in a different folder, start the app with it: `notes.exe D:\MyNote
 - **Hideable panels** and a Zen mode that shows only the text.
 - **Settings & custom shortcuts** (`Ctrl+,` or the gear icon at the bottom of the sidebar): configure the default notes folder, startup update check, panel persistence, theme (System / Light / Dark), editor soft wrap, line numbers, font size, autosave delay, and custom keyboard shortcuts (including 2-key chords like `Ctrl+K Z`) with conflict detection. Preferences are saved in `%APPDATA%\Notes\settings.json`.
 - **Safe delete**: deleted notes and folders move to a hidden `.trash` folder inside the notes folder.
-- **One window**: starting the app while it is already open on the same folder brings that window to the front.
+- **One window per folder**: starting the app again for the same folder uses its existing window.
 
 ## Using Tasks
 
@@ -69,6 +84,7 @@ To keep notes in a different folder, start the app with it: `notes.exe D:\MyNote
 | Ctrl+O | Import `.md` / `.txt` files |
 | Ctrl+Shift+V | Markdown preview on or off |
 | Ctrl+N / Ctrl+Shift+N | New note / new folder |
+| Ctrl+Q | Quit |
 | Ctrl+B | Show or hide the folder sidebar |
 | Ctrl+Alt+B | Show or hide the note list |
 | Ctrl+K then Z | Zen mode (text only) |

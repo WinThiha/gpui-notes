@@ -9,9 +9,11 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::NotesApp;
+use crate::effective_tray;
 use crate::settings::{
-    AUTOSAVE_PRESETS_MS, MAX_BINDINGS_PER_ACTION, MAX_FONT_SIZE, MIN_FONT_SIZE, ThemePreference,
-    default_notes_dir,
+    AUTOSAVE_PRESETS_MS, CloseAction, MAX_BINDINGS_PER_ACTION, MAX_FONT_SIZE, MIN_FONT_SIZE,
+    MinimizeAction, RelaunchAction, ThemePreference, TrayClick, default_notes_dir,
+    is_startup_enabled,
 };
 use crate::shortcuts::{
     BUILTIN_SHORTCUTS, SHORTCUTS, ShortcutCategory, ShortcutConflict, active_bindings,
@@ -420,10 +422,158 @@ impl NotesApp {
             ),
         ];
 
+        let tray = self.settings.tray;
+        let no_tray = self.desktop.no_tray;
+        let tray_enabled_ctrl = Button::new("toggle-tray-enabled")
+            .small()
+            .outline()
+            .selected(effective_tray(tray, no_tray))
+            .disabled(no_tray)
+            .label(if effective_tray(tray, no_tray) {
+                "On"
+            } else {
+                "Off"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settings.tray.tray_enabled = !this.settings.tray.tray_enabled;
+                this.save_settings(cx);
+                cx.notify();
+            }))
+            .into_any_element();
+
+        let close_action_ctrl = h_flex()
+            .gap_1()
+            .children(CloseAction::ALL.into_iter().enumerate().map(|(idx, action)| {
+                Button::new(("tray-close-action", idx))
+                    .small()
+                    .outline()
+                    .selected(tray.close_action == action)
+                    .label(action.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.tray.close_action = action;
+                        this.save_settings(cx);
+                        cx.notify();
+                    }))
+            }))
+            .into_any_element();
+
+        let minimize_action_ctrl = h_flex()
+            .gap_1()
+            .children(
+                MinimizeAction::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, action)| {
+                        Button::new(("tray-minimize-action", idx))
+                            .small()
+                            .outline()
+                            .selected(tray.minimize_action == action)
+                            .label(action.label())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.tray.minimize_action = action;
+                                this.save_settings(cx);
+                                cx.notify();
+                            }))
+                    }),
+            )
+            .into_any_element();
+
+        let tray_click_ctrl = h_flex()
+            .gap_1()
+            .children(TrayClick::ALL.into_iter().enumerate().map(|(idx, click)| {
+                Button::new(("tray-click-action", idx))
+                    .small()
+                    .outline()
+                    .selected(tray.tray_click == click)
+                    .label(click.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.tray.tray_click = click;
+                        this.save_settings(cx);
+                        cx.notify();
+                    }))
+            }))
+            .into_any_element();
+
+        let relaunch_ctrl = h_flex()
+            .gap_1()
+            .children(
+                RelaunchAction::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, action)| {
+                        Button::new(("tray-relaunch-action", idx))
+                            .small()
+                            .outline()
+                            .selected(tray.relaunch_action == action)
+                            .label(action.label())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.tray.relaunch_action = action;
+                                this.save_settings(cx);
+                                cx.notify();
+                            }))
+                    }),
+            )
+            .into_any_element();
+
+        let startup_enabled = is_startup_enabled();
+        let startup_ctrl = self.render_toggle_button(
+            "toggle-start-with-windows",
+            startup_enabled,
+            |this, _, cx| {
+                this.set_startup_enabled(!is_startup_enabled(), cx);
+            },
+            cx,
+        );
+
+        let tray_rows = vec![
+            self.render_setting_row(
+                "System tray & background mode",
+                if no_tray {
+                    "Disabled for this session by --no-tray."
+                } else {
+                    "Keep Notes running in the notification area for instant shortcut access."
+                },
+                tray_enabled_ctrl,
+                cx,
+            ),
+            self.render_setting_row(
+                "Close button (X)",
+                "Choose whether closing the window hides Notes to the tray or quits.",
+                close_action_ctrl,
+                cx,
+            ),
+            self.render_setting_row(
+                "Minimize button (_)",
+                "Choose whether minimizing hides Notes to the tray or stays on the taskbar.",
+                minimize_action_ctrl,
+                cx,
+            ),
+            self.render_setting_row(
+                "Tray icon click",
+                "Action when clicking the Notes icon in the notification area.",
+                tray_click_ctrl,
+                cx,
+            ),
+            self.render_setting_row(
+                "Shortcut (Ctrl+Alt+N) when focused",
+                "Action when re-launching Notes while its window is already focused.",
+                relaunch_ctrl,
+                cx,
+            ),
+            self.render_setting_row(
+                "Start minimized with Windows",
+                "Launch Notes minimized in the background when you sign in.",
+                startup_ctrl,
+                cx,
+            ),
+        ];
+
         vec![
             self.render_card("Storage", None, storage_rows, cx)
                 .into_any_element(),
             self.render_card("Behavior", None, behavior_rows, cx)
+                .into_any_element(),
+            self.render_card("System Tray & Background", None, tray_rows, cx)
                 .into_any_element(),
         ]
     }
