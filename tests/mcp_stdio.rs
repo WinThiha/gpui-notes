@@ -253,14 +253,10 @@ fn task_mutations_and_status_filters() {
     let added = client.tool(
         "add_task",
         json!({"note_path":"Planning.md","label":"Scheduled",
-        "heading":"Tasks","defer":"2099-02-03","due":"2099-04-05"}),
+        "heading":"Tasks","due":"2099-04-05"}),
     );
-    assert_eq!(added["task"]["defer"], "2099-02-03");
     assert_eq!(added["task"]["due"], "2099-04-05");
-    assert_eq!(
-        client.tool("list_tasks", json!({"status":"deferred"}))["tasks"][0]["label"],
-        "Scheduled"
-    );
+    assert_eq!(client.tool("list_tasks", json!({"status":"open"}))["tasks"].as_array().unwrap().len(), 3);
     assert!(
         fs::read_to_string(root.path().join("Planning.md"))
             .unwrap()
@@ -275,10 +271,9 @@ fn task_mutations_and_status_filters() {
         "update_task",
         json!({"note_path":"Planning.md","revision":added["revision"],
         "marker_start":added["task"]["marker_start"],"marker_end":added["task"]["marker_end"],
-        "status":"done","defer":null}),
+        "status":"done"}),
     );
     assert_eq!(changed["task"]["status"], "done");
-    assert!(changed["task"]["defer"].is_null());
     assert!(fs::read_to_string(root.path().join("Planning.md"))
         .unwrap().contains("- [x] Scheduled due:2099-04-05"));
     let stale = client.call(
@@ -291,6 +286,9 @@ fn task_mutations_and_status_filters() {
     assert_eq!(stale["current_revision"], changed["revision"]);
     let completed = client.resource_json("notes://tasks/completed");
     assert_eq!(completed["tasks"][0]["label"], "Scheduled");
+    assert_eq!(client.tool("list_tasks", json!({"status":"done"}))["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(client.tool("list_tasks", json!({"status":"dropped"}))["tasks"].as_array().unwrap().len(), 0);
+    assert_eq!(client.tool("list_tasks", json!({"status":"all"}))["tasks"].as_array().unwrap().len(), 3);
 
     let open = client.tool("list_tasks", json!({"note_path":"Planning.md"}));
     let first = &open["tasks"][0];

@@ -1957,12 +1957,14 @@ mod tests {
                 fs::read_to_string(&path)?,
                 format!("Header\r\n\r\n- {marker_text} Café due:2027-01-01\r\n")
             );
+            if status == TaskStatus::Done {
+                assert!(
+                    store
+                        .set_task_status(&path, &stale, stale_marker.clone(), TaskStatus::Done)
+                        .is_err()
+                );
+            }
         }
-        assert!(
-            store
-                .set_task_status(&path, &stale, stale_marker, TaskStatus::Done)
-                .is_err()
-        );
         Ok(())
     }
 

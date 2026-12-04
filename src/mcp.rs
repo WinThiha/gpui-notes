@@ -342,7 +342,6 @@ impl Server {
             .filter(|note| filter.matches(note))
             .collect();
         let total = notes.len();
-        let today = SimpleDate::today();
         let page: Vec<_> = notes
             .into_iter()
             .skip(offset)
@@ -350,7 +349,7 @@ impl Server {
             .map(|note| {
                 json!({"path":self.path(note),"title":note.title,"folder":note.folder,
                 "ext":extension(note),"tags":note.tags,"modified_unix":modified(note),
-                "open_tasks":note.tasks.iter().filter(|task| task.is_active_open(today)).count(),
+                "open_tasks":note.tasks.iter().filter(|task| task.is_open()).count(),
                 "completed_tasks":note.tasks.iter().filter(|task| task.is_done()).count(),
                 "revision":note.revision_hash})
             })
@@ -395,11 +394,10 @@ impl Server {
 
     fn read_note(&self, args: &Value) -> ToolResult {
         let note = self.find_note(required(args, "path")?)?;
-        let today = SimpleDate::today();
         let tasks: Vec<_> = note
             .tasks
             .iter()
-            .map(|task| self.task_json(note, task, today))
+            .map(|task| self.task_json(note, task))
             .collect();
         Ok(
             json!({"path":self.path(note),"title":note.title,"folder":note.folder,
@@ -501,7 +499,7 @@ impl Server {
         let note = self.stored_note(&path)?;
         Ok(json!({"path":relative,"revision":note.revision_hash,
             "tags":note.tags.iter().filter(|tag| tag.as_str() != "private").collect::<Vec<_>>(),
-            "open_tasks":note.tasks.iter().filter(|task| task.is_active_open(SimpleDate::today())).count()}))
+            "open_tasks":note.tasks.iter().filter(|task| task.is_open()).count()}))
     }
 
     fn stored_note(&self, path: &Path) -> Result<&Note, Value> {
