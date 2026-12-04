@@ -419,7 +419,7 @@ fn run(
         let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         let icon = LoadImageW(
             module,
-            1 as *const u16,
+            std::ptr::without_provenance(1), // MAKEINTRESOURCEW(1)
             IMAGE_ICON,
             GetSystemMetrics(SM_CXSMICON),
             GetSystemMetrics(SM_CYSMICON),
