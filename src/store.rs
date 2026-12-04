@@ -532,14 +532,12 @@ impl Store {
         Ok(path)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn add_task(
         &mut self,
         path: &Path,
         expected_hash: Option<&str>,
         label: &str,
         status: TaskStatus,
-        defer: Option<SimpleDate>,
         due: Option<SimpleDate>,
         heading: Option<&str>,
     ) -> io::Result<usize> {
@@ -555,10 +553,8 @@ impl Store {
             TaskStatus::Dropped => '-',
         };
         let mut line = format!("- [{marker}] {label}");
-        for (name, date) in [("defer", defer), ("due", due)] {
-            if let Some(date) = date {
-                line.push_str(&format!(" {name}:{}", date.format()));
-            }
+        if let Some(date) = due {
+            line.push_str(&format!(" due:{}", date.format()));
         }
         let offset = match heading {
             Some(heading) => heading_end(&note.content, heading)?,
@@ -665,17 +661,7 @@ impl Store {
         marker: Range<usize>,
         status: TaskStatus,
     ) -> io::Result<()> {
-        self.update_task(path, revision, marker, Some(status), None)
-    }
-
-    pub fn set_task_defer(
-        &mut self,
-        path: &Path,
-        revision: &[u8],
-        marker: Range<usize>,
-        defer: Option<SimpleDate>,
-    ) -> io::Result<()> {
-        self.update_task(path, revision, marker, None, Some(defer))
+        self.update_task(path, revision, marker, Some(status))
     }
 
     pub fn update_task(
@@ -684,17 +670,12 @@ impl Store {
         expected_revision: &[u8],
         marker: Range<usize>,
         status: Option<TaskStatus>,
-        defer: Option<Option<SimpleDate>>,
     ) -> io::Result<()> {
         let revision = expected_revision;
         let (i, task_idx) = self.resolve_task(path, revision, marker.clone())?;
         let note = &self.notes[i];
         let task = &note.tasks[task_idx];
         let mut raw = revision.to_vec();
-        // Apply the later edit first so both ranges still refer to the original bytes.
-        if let Some(defer) = defer {
-            edit_task_defer(&mut raw, note, task, defer)?;
-        }
         if let Some(status) = status.filter(|status| *status != task.status) {
             let open = original_offset(revision, marker.start).ok_or_else(stale_task)?;
             let close = original_offset(revision, marker.end - 1).ok_or_else(stale_task)?;
@@ -1091,52 +1072,6 @@ impl Store {
             self.sort();
         }
     }
-}
-
-fn edit_task_defer(
-    raw: &mut Vec<u8>,
-    note: &Note,
-    task: &NoteTask,
-    defer: Option<SimpleDate>,
-) -> io::Result<()> {
-    let revision = &note.revision;
-    let marker = &task.marker;
-    let start = original_end_offset(revision, marker.end).ok_or_else(stale_task)?;
-    let end = revision[start..]
-        .iter()
-        .position(|&b| matches!(b, b'\r' | b'\n'))
-        .map_or(revision.len(), |offset| start + offset);
-    let mut tokens = Vec::with_capacity(task.defer_tokens.len());
-    for tok in &task.defer_tokens {
-        let from = original_end_offset(revision, tok.start).ok_or_else(stale_task)?;
-        let to = original_end_offset(revision, tok.end).ok_or_else(stale_task)?;
-        let before = &note.content[marker.end..tok.start];
-        let separator = original_end_offset(revision, marker.end + before.trim_end().len())
-            .ok_or_else(stale_task)?;
-        tokens.push((from..to, separator));
-    }
-    if let Some(date) = defer {
-        let token = format!("defer:{}", date.format());
-        if let Some((first, _)) = tokens.first().cloned() {
-            for (dup, separator) in tokens.into_iter().skip(1).rev() {
-                raw.drain(separator..dup.end);
-            }
-            raw.splice(first, token.bytes());
-        } else {
-            let at = start + revision[start..end].trim_ascii_end().len();
-            raw.splice(at..at, format!(" {token}").bytes());
-        }
-    } else {
-        if task.defer.is_some() && tokens.is_empty() {
-            return Err(io::Error::other(
-                "Could not clear the defer date on this task.",
-            ));
-        }
-        for (token, separator) in tokens.into_iter().rev() {
-            raw.drain(separator..token.end);
-        }
-    }
-    Ok(())
 }
 
 pub const REVISION_CONFLICT_MSG: &str = "The note changed. Review the refreshed note and try again.";
@@ -1780,24 +1715,6 @@ mod tests {
     }
 
     #[test]
-    fn task_defer_failure_leaves_status_unchanged() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("Tasks.md");
-        let original = b"- [ ] Task defer:2099-02-03\r\n";
-        fs::write(&path, original)?;
-        let mut store = Store::open(dir.path().to_path_buf())?;
-        let task = &mut store.notes[0].tasks[0];
-        let marker = task.marker.clone();
-        // Exercise the defer error branch with a cached date lacking an editable range.
-        assert!(task.defer.is_some());
-        task.defer_tokens.clear();
-        assert!(store.update_task(&path, original, marker, Some(TaskStatus::Done), Some(None)).is_err());
-        assert_eq!(fs::read(&path)?, original);
-        assert_eq!(store.notes[0].tasks[0].status, TaskStatus::Open);
-        Ok(())
-    }
-
-    #[test]
     fn checked_writes_and_deletes_share_the_vault_lock() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("Note.md");
@@ -1890,19 +1807,17 @@ mod tests {
         let initial = "Work\r\n====\r\n\r\n- [ ] First\r\n\r\nOverview\r\n\r\n  Next\r\n  ====\r\n\r\n- [ ] Second";
         let path = store.create_with_content("", "Note", "md", initial)?;
         let hash = hash_revision(initial.as_bytes());
-        let defer = SimpleDate::parse("2026-12-05");
         let due = SimpleDate::parse("2026-12-10");
-        let index = store.add_task(&path, Some(&hash), "Added", TaskStatus::Dropped, defer, due, Some("Work"))?;
+        let index = store.add_task(&path, Some(&hash), "Added", TaskStatus::Dropped, due, Some("Work"))?;
         assert_eq!(index, 1);
         let note = &store.notes[store.index_of(&path).unwrap()];
-        assert_eq!(note.tasks[index].defer, defer);
         assert_eq!(note.tasks[index].due, due);
         assert_eq!(note.tasks[index].status, TaskStatus::Dropped);
-        assert!(is_revision_conflict(&store.add_task(&path, Some(&hash), "Stale", TaskStatus::Open, None, None, None).unwrap_err()));
-        assert_eq!(store.add_task(&path, None, "Last", TaskStatus::Done, None, None, None)?, 3);
+        assert!(is_revision_conflict(&store.add_task(&path, Some(&hash), "Stale", TaskStatus::Open, None, None).unwrap_err()));
+        assert_eq!(store.add_task(&path, None, "Last", TaskStatus::Done, None, None)?, 3);
         assert_eq!(
             fs::read(&path)?,
-            b"Work\r\n====\r\n\r\n- [ ] First\r\n\r\nOverview\r\n\r\n- [-] Added defer:2026-12-05 due:2026-12-10\r\n\r\n  Next\r\n  ====\r\n\r\n- [ ] Second\r\n- [x] Last"
+            b"Work\r\n====\r\n\r\n- [ ] First\r\n\r\nOverview\r\n\r\n- [-] Added due:2026-12-10\r\n\r\n  Next\r\n  ====\r\n\r\n- [ ] Second\r\n- [x] Last"
         );
         Ok(())
     }
@@ -2020,7 +1935,7 @@ mod tests {
     }
 
     #[test]
-    fn updates_status_and_defer_without_changing_other_bytes() -> io::Result<()> {
+    fn updates_status_without_changing_other_bytes() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("Checklist.md");
         fs::write(&path, "Header\r\n\r\n- [ ] Café due:2027-01-01\r\n")?;
@@ -2042,45 +1957,14 @@ mod tests {
                 fs::read_to_string(&path)?,
                 format!("Header\r\n\r\n- {marker_text} Café due:2027-01-01\r\n")
             );
-        }
-        for (date, suffix) in [
-            (SimpleDate::parse("2026-12-08"), " defer:2026-12-08"),
-            (SimpleDate::parse("2026-12-09"), " defer:2026-12-09"),
-            (None, ""),
-        ] {
-            let (revision, marker) = target(&store);
-            store.set_task_defer(&path, &revision, marker, date)?;
-            assert_eq!(store.notes[0].tasks[0].defer, date);
-            assert_eq!(
-                fs::read_to_string(&path)?,
-                format!("Header\r\n\r\n- [ ] Café due:2027-01-01{suffix}\r\n")
-            );
-            if date.is_some() {
+            if status == TaskStatus::Done {
                 assert!(
                     store
-                        .set_task_defer(&path, &stale, stale_marker.clone(), None)
+                        .set_task_status(&path, &stale, stale_marker.clone(), TaskStatus::Done)
                         .is_err()
                 );
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn keeps_a_task_addressable_when_its_only_date_is_cleared() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("Checklist.md");
-        fs::write(&path, "- [ ] DEFER:2026-12-08")?;
-        let mut store = Store::open(dir.path().to_owned())?;
-        let note = &store.notes[0];
-        let revision = Arc::clone(&note.revision);
-        let marker = note.tasks[0].marker.clone();
-        store.set_task_defer(&path, &revision, marker.clone(), None)?;
-        assert_eq!(store.notes[0].tasks[0].label, "Untitled task");
-        let revision = Arc::clone(&store.notes[0].revision);
-        store.set_task_status(&path, &revision, marker, TaskStatus::Dropped)?;
-        assert_eq!(fs::read_to_string(&path)?, "- [-]");
-        assert!(store.notes[0].tasks[0].is_dropped());
         Ok(())
     }
 

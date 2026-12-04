@@ -71,17 +71,16 @@ fn tools() -> Vec<Tool> {
         tool!("delete_note", "Move a note to the trash.", false, true, true, ["path"],
             {"path":string,"expected_revision":string}),
         tool!("list_tasks", "List tasks by status or note.", true, false, true, [],
-            {"status":{"type":"string","enum":["open","deferred","done","dropped","all"],"default":"open"},
+            {"status":{"type":"string","enum":["open","done","dropped","all"],"default":"open"},
              "note_path":string,"folder":string,"tag":string}),
         tool!("add_task", "Add a task to a note.", false, false, false, ["label","note_path"],
             {"label":string,"note_path":string,
              "status":{"type":"string","enum":["open","done","dropped"],"default":"open"},
-             "defer":date,"due":date,"heading":string,"expected_revision":string}),
-        tool!("update_task", "Change a task's status or defer date.", false, true, false,
+             "due":date,"heading":string,"expected_revision":string}),
+        tool!("update_task", "Change a task's status.", false, true, false,
             ["note_path","revision","marker_start","marker_end"],
             {"note_path":string,"revision":string,"marker_start":offset,"marker_end":offset,
-             "status":status,"checked":{"type":"boolean"},
-             "defer":{"type":["string","null"],"format":"date"}}),
+             "status":status,"checked":{"type":"boolean"}}),
         tool!("reorder_task", "Swap tasks within a checklist.", false, true, false,
             ["note_path","revision","marker_start","marker_end"],
             {"note_path":string,"revision":string,"marker_start":offset,"marker_end":offset,
@@ -296,8 +295,7 @@ impl Server {
     fn index(&self) -> Value {
         let mut folders = BTreeSet::new();
         let mut tags = BTreeMap::new();
-        let today = SimpleDate::today();
-        let mut counts = [0; 4];
+        let mut counts = [0; 3];
         let mut note_count = 0;
         for note in self.visible_notes() {
             note_count += 1;
@@ -311,15 +309,14 @@ impl Server {
             }
             for task in &note.tasks {
                 counts[match task.status {
-                    TaskStatus::Open if task.is_deferred(today) => 1,
                     TaskStatus::Open => 0,
-                    TaskStatus::Done => 2,
-                    TaskStatus::Dropped => 3,
+                    TaskStatus::Done => 1,
+                    TaskStatus::Dropped => 2,
                 }] += 1;
             }
         }
         json!({"note_count":note_count,"folders":folders,"tags":tags,"open_tasks":counts[0],
-            "deferred_tasks":counts[1],"done_tasks":counts[2],"dropped_tasks":counts[3]})
+            "done_tasks":counts[1],"dropped_tasks":counts[2]})
     }
 
     fn call(&mut self, name: &str, args: &Value) -> ToolResult {
@@ -345,7 +342,6 @@ impl Server {
             .filter(|note| filter.matches(note))
             .collect();
         let total = notes.len();
-        let today = SimpleDate::today();
         let page: Vec<_> = notes
             .into_iter()
             .skip(offset)
@@ -353,7 +349,7 @@ impl Server {
             .map(|note| {
                 json!({"path":self.path(note),"title":note.title,"folder":note.folder,
                 "ext":extension(note),"tags":note.tags,"modified_unix":modified(note),
-                "open_tasks":note.tasks.iter().filter(|task| task.is_active_open(today)).count(),
+                "open_tasks":note.tasks.iter().filter(|task| task.is_open()).count(),
                 "completed_tasks":note.tasks.iter().filter(|task| task.is_done()).count(),
                 "revision":note.revision_hash})
             })
@@ -398,11 +394,10 @@ impl Server {
 
     fn read_note(&self, args: &Value) -> ToolResult {
         let note = self.find_note(required(args, "path")?)?;
-        let today = SimpleDate::today();
         let tasks: Vec<_> = note
             .tasks
             .iter()
-            .map(|task| self.task_json(note, task, today))
+            .map(|task| self.task_json(note, task))
             .collect();
         Ok(
             json!({"path":self.path(note),"title":note.title,"folder":note.folder,
@@ -504,7 +499,7 @@ impl Server {
         let note = self.stored_note(&path)?;
         Ok(json!({"path":relative,"revision":note.revision_hash,
             "tags":note.tags.iter().filter(|tag| tag.as_str() != "private").collect::<Vec<_>>(),
-            "open_tasks":note.tasks.iter().filter(|task| task.is_active_open(SimpleDate::today())).count()}))
+            "open_tasks":note.tasks.iter().filter(|task| task.is_open()).count()}))
     }
 
     fn stored_note(&self, path: &Path) -> Result<&Note, Value> {
@@ -535,7 +530,7 @@ impl Server {
 
     fn list_tasks(&self, args: &Value) -> ToolResult {
         let status = string(args, "status")?.unwrap_or("open");
-        if !matches!(status, "all" | "open" | "deferred" | "done" | "dropped") {
+        if !matches!(status, "all" | "open" | "done" | "dropped") {
             return Err(error("Unknown task status"));
         }
         let folder = string(args, "folder")?;
@@ -543,7 +538,6 @@ impl Server {
         let path = string(args, "note_path")?
             .map(|path| self.find_note(path))
             .transpose()?;
-        let today = SimpleDate::today();
         let mut tasks = Vec::new();
         for note in self.visible_notes() {
             if path.is_some_and(|selected| selected.path != note.path)
@@ -553,21 +547,20 @@ impl Server {
             }
             for task in &note.tasks {
                 let matched = match status {
-                    "open" => task.is_active_open(today),
-                    "deferred" => task.is_deferred(today),
+                    "open" => task.is_open(),
                     "done" => task.is_done(),
                     "dropped" => task.is_dropped(),
                     _ => true,
                 };
                 if matched {
-                    tasks.push(self.task_json(note, task, today));
+                    tasks.push(self.task_json(note, task));
                 }
             }
         }
         Ok(json!({"tasks":tasks}))
     }
 
-    fn task_json(&self, note: &Note, task: &NoteTask, today: SimpleDate) -> Value {
+    fn task_json(&self, note: &Note, task: &NoteTask) -> Value {
         let status = match task.status {
             TaskStatus::Open => "open",
             TaskStatus::Done => "done",
@@ -581,8 +574,8 @@ impl Server {
         json!({"note_path":self.path(note),"note_title":note.title,"folder":note.folder,
             "revision":note.revision_hash,
             "marker_start":task.marker.start,"marker_end":task.marker.end,"line_number":line_number,
-            "label":task.label,"status":status,"checked":task.checked,"defer":task.defer.map(|d| d.format()),
-            "due":task.due.map(|d| d.format()),"is_deferred":task.is_deferred(today),
+            "label":task.label,"status":status,"checked":task.checked,
+            "due":task.due.map(|d| d.format()),
             "list_id":task.list_id,"reorderable":note.tasks.iter().any(|other| same_list(task, other))})
     }
 
@@ -595,11 +588,10 @@ impl Server {
             return Err(error("Task labels cannot include #private via MCP"));
         }
         let status = task_status(args)?.unwrap_or(TaskStatus::Open);
-        let defer = date(args, "defer")?;
         let due = date(args, "due")?;
         let heading = string(args, "heading")?;
         let expected = string(args, "expected_revision")?;
-        let date_bytes = usize::from(defer.is_some()) * 17 + usize::from(due.is_some()) * 15;
+        let date_bytes = usize::from(due.is_some()) * 15;
         // The task marker uses six bytes and the insertion can add three line endings.
         let added_bytes = label.len() + date_bytes + 6 + 6;
         check_size(added_bytes)?;
@@ -615,11 +607,11 @@ impl Server {
         let hash = note.revision_hash.clone();
         let result = self
             .store
-            .add_task(&path, Some(&hash), label, status, defer, due, heading);
+            .add_task(&path, Some(&hash), label, status, due, heading);
         let task_index = self.check_write(result, &relative)?;
         let note = self.find_note(&relative)?;
         Ok(json!({"note_path":relative,"revision":note.revision_hash,
-            "task":self.task_json(note, &note.tasks[task_index], SimpleDate::today())}))
+            "task":self.task_json(note, &note.tasks[task_index])}))
     }
 
     fn edit_task(&mut self, name: &str, args: &Value) -> ToolResult {
@@ -681,20 +673,10 @@ impl Server {
                 }
             })
         });
-        let defer = date(args, "defer")?;
-        let set_defer = args.get("defer").is_some();
-        if status.is_none() && !set_defer {
-            return Err(error("Provide status, checked, or defer"));
+        if status.is_none() {
+            return Err(error("Provide status or checked"));
         }
-        let growth = if defer.is_some() && task.defer_tokens.is_empty() {
-            17
-        } else {
-            0
-        };
-        check_size(revision.len() + growth)?;
-        let result = self.store.update_task(
-            &path, &revision, marker.clone(), status, set_defer.then_some(defer),
-        );
+        let result = self.store.update_task(&path, &revision, marker.clone(), status);
         self.check_write(result, &relative)?;
         let note = self.find_note(&relative)?;
         let task = note
@@ -703,7 +685,7 @@ impl Server {
             .find(|task| task.marker == marker)
             .ok_or_else(|| error("Updated task not found"))?;
         Ok(
-            json!({"note_path":relative,"revision":note.revision_hash,"task":self.task_json(note, task, SimpleDate::today())}),
+            json!({"note_path":relative,"revision":note.revision_hash,"task":self.task_json(note, task)}),
         )
     }
 }
