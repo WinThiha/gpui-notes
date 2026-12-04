@@ -1614,9 +1614,6 @@ fn confined_note_path(root: &Path, canonical_root: &Path, path: &Path) -> io::Re
     let relative = path.strip_prefix(root)
         .map_err(|_| invalid_input("Path escapes the notes vault."))?;
     let mut component_path = root.to_path_buf();
-    if is_link(&fs::symlink_metadata(&component_path)?) {
-        return Err(invalid_input("Linked paths are excluded from the notes vault."));
-    }
     for component in relative.components() {
         component_path.push(component);
         if is_link(&fs::symlink_metadata(&component_path)?) {
@@ -1734,8 +1731,6 @@ fn sanitize(name: &str) -> String {
         .to_string()
 }
 
-/// `#tag` words: `#` at the start of a word, followed by letters, digits,
-/// `_`, `-` or `/`, containing at least one letter. Returned lowercase.
 pub(crate) fn has_private_tag(content: &str) -> bool {
     extract_tags(content).iter().any(|tag| tag == "private")
 }
@@ -1747,6 +1742,8 @@ pub(crate) fn reject_private_content(content: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// `#tag` words: `#` at the start of a word, followed by letters, digits,
+/// `_`, `-` or `/`, containing at least one letter. Returned lowercase.
 fn extract_tags(content: &str) -> Vec<String> {
     let mut tags = Vec::new();
     let mut prev_is_space = true;
@@ -2155,6 +2152,56 @@ mod tests {
         store.set_task_status(&path, &revision, marker, TaskStatus::Dropped)?;
         assert_eq!(fs::read_to_string(&path)?, "- [-]");
         assert!(store.notes[0].tasks[0].is_dropped());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn opens_and_saves_notes_when_vault_root_is_a_junction() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let real_root = parent.path().join("real-vault");
+        let linked_root = parent.path().join("linked-vault");
+        let outside = parent.path().join("outside");
+        fs::create_dir_all(&real_root)?;
+        fs::create_dir_all(&outside)?;
+        fs::write(real_root.join("Hello.md"), "hello")?;
+        fs::write(outside.join("Escape.md"), "outside")?;
+
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &linked_root.to_string_lossy(),
+                &real_root.to_string_lossy(),
+            ])
+            .status()?;
+        assert!(status.success(), "mklink /J failed");
+
+        let inner_link = real_root.join("inner-escape");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &inner_link.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()?;
+        assert!(status.success(), "inner mklink /J failed");
+
+        let mut store = Store::open(linked_root.clone())?;
+        assert_eq!(store.notes.len(), 1);
+        assert_eq!(store.notes[0].title, "Hello");
+
+        let note_path = linked_root.join("Hello.md");
+        let rev = store.notes[0].revision_hash.clone();
+        store.save_checked_hash(&note_path, &rev, "updated")?;
+        assert_eq!(fs::read_to_string(real_root.join("Hello.md"))?, "updated");
+        assert!(store.resolve_existing_note_rel("inner-escape/Escape.md").is_err());
+
+        let _ = fs::remove_dir(&inner_link);
+        let _ = fs::remove_dir(&linked_root);
         Ok(())
     }
 }
