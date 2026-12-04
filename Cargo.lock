@@ -3838,6 +3838,7 @@ dependencies = [
  "embed-resource",
  "gpui-kit",
  "markdown",
+ "notify",
  "raw-window-handle",
  "semver",
  "serde",

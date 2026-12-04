@@ -17,6 +17,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $dir = Join-Path $env:LOCALAPPDATA 'Programs\Notes'
 $exe = Join-Path $dir 'notes.exe'
+$mcpExe = Join-Path $dir 'notes-mcp.exe'
 $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Notes.lnk'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
@@ -56,22 +57,49 @@ if ($Uninstall) {
 
 New-Item -ItemType Directory -Force $dir | Out-Null
 $new = Join-Path $dir 'notes.new.exe'
+$newMcp = Join-Path $dir 'notes-mcp.new.exe'
+$hasMcp = $false
 if ($Build) {
     & (Join-Path $PSScriptRoot 'build.ps1')
+    Copy-Item (Join-Path $PSScriptRoot 'target\release\notes-mcp.exe') $newMcp -Force
     Copy-Item (Join-Path $PSScriptRoot 'target\release\notes.exe') $new -Force
+    $hasMcp = $true
 } else {
     Write-Host 'Downloading Notes...'
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $url = 'https://github.com/WinThiha/gpui-notes/releases/latest/download/notes.exe'
+    $url = 'https://github.com/WinThiha/gpui-notes/releases/latest/download'
     $ProgressPreference = 'SilentlyContinue'
-    Invoke-WebRequest $url -OutFile $new -UseBasicParsing
+    Invoke-WebRequest "$url/notes.exe" -OutFile $new -UseBasicParsing
+    try {
+        Invoke-WebRequest "$url/notes-mcp.exe" -OutFile $newMcp -UseBasicParsing
+        $hasMcp = $true
+    } catch {
+        Remove-Item -LiteralPath $newMcp -ErrorAction SilentlyContinue
+        $response = $_.Exception.Response
+        if ($null -eq $response -or $response.StatusCode -ne [Net.HttpStatusCode]::NotFound) {
+            Remove-Item -LiteralPath $new -ErrorAction SilentlyContinue
+            throw "Could not download notes-mcp.exe. $($_.Exception.Message)"
+        }
+        if (Test-Path -LiteralPath $mcpExe) {
+            Remove-Item -LiteralPath $new -ErrorAction SilentlyContinue
+            throw 'This release does not include notes-mcp.exe, but it is already installed. Use a release that includes both executables.'
+        }
+    }
 }
 Stop-RunningNotes
+if ($hasMcp) {
+    try {
+        Move-Item -LiteralPath $newMcp -Destination $mcpExe -Force
+    } catch {
+        Remove-Item -LiteralPath $new, $newMcp -ErrorAction SilentlyContinue
+        throw "Could not install notes-mcp.exe. Close any MCP clients using it and run install.ps1 again. $($_.Exception.Message)"
+    }
+}
 try {
-    Move-Item $new $exe -Force
+    Move-Item -LiteralPath $new -Destination $exe -Force
 } catch {
-    Remove-Item $new -ErrorAction SilentlyContinue
-    throw 'Notes is running. Close it and run this again.'
+    Remove-Item -LiteralPath $new -ErrorAction SilentlyContinue
+    throw "Could not install notes.exe. Close Notes and run install.ps1 again. $($_.Exception.Message)"
 }
 
 $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)

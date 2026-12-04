@@ -46,6 +46,31 @@ For a PowerShell installation, save and run [install.ps1](install.ps1). The scri
 | `notes.exe --quit` | Quit Notes for the selected folder |
 | `notes.exe --quit-all` | Quit all running Notes instances |
 
+## AI Agent / MCP Support
+
+`notes-mcp.exe` is a local MCP server that clients launch over standard input and output. The Windows installer places it next to `notes.exe`. It is also available as a standalone release asset.
+
+- `--root "D:\My Notes"` selects the notes folder. Use the same folder you open in Notes.
+- `--read-only` limits MCP clients to read operations. Omit it to allow writes.
+- `--print-config` prints the JSON configuration for the selected executable, folder, and mode.
+
+Run these commands in PowerShell. Replace `D:\My Notes` with your notes folder and adjust `$notesMcp` if you downloaded the standalone executable.
+
+```powershell
+$notesMcp = Join-Path $env:LOCALAPPDATA 'Programs\Notes\notes-mcp.exe'
+& $notesMcp --root 'D:\My Notes' --read-only --print-config
+```
+
+Merge the printed `mcpServers.notes` entry into the configuration for Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`) or Cursor (`.cursor/mcp.json` in your project). [Claude Desktop setup](https://py.sdk.modelcontextprotocol.io/get-started/real-host/#claude-desktop) · [Cursor setup](https://cursor.com/guides/coding-agent-mcp#how-to-add-an-mcp-server-in-cursor)
+
+For Claude Code, register the server from the same PowerShell session. [Claude Code setup](https://code.claude.com/docs/en/mcp#option-3-add-a-local-stdio-server)
+
+```powershell
+claude mcp add --transport stdio notes -- "$notesMcp" --root 'D:\My Notes' --read-only
+```
+
+MCP excludes notes in the `Private/` folder and notes tagged `#private`. The GUI reloads external changes, including changes made through MCP, and updates open Markdown previews. If a note changes on disk while you have unsaved edits, autosave pauses and you can choose **Reload from disk**, **Overwrite disk**, or **Save copy**.
+
 ## System tray and background mode
 
 Notes can stay in the background when you minimize or close its window. Click the tray icon to show Notes or use the click action you set in Settings. Right-click the tray icon for **Show/Hide**, **New Note**, **Settings**, **Start with Windows**, and **Quit**.
@@ -109,7 +134,7 @@ Requires a recent stable Rust toolchain.
 pwsh -File build.ps1
 ```
 
-The executable is written to `target\release\notes.exe`. `pwsh -File install.ps1 -Build` builds and installs it in one step.
+The executables are written to `target\release\notes.exe` and `target\release\notes-mcp.exe`. `pwsh -File install.ps1 -Build` builds and installs both in one step.
 
 The project builds with the GNU toolchain (`x86_64-pc-windows-gnu` plus MinGW), which needs no administrator rights or Visual Studio. With [scoop](https://scoop.sh):
 
@@ -119,7 +144,7 @@ scoop install rustup-gnu mingw
 
 GPUI compiles its shaders into the executable with `fxc.exe` from the Windows SDK, so the app does not have to compile them at every start. `build.ps1` first builds `tools/fxc.rs`, a small stand-in that uses the compiler DLL shipped with Windows, so the SDK is not needed. With the SDK installed, a plain `cargo build --release` works too.
 
-Merging Conventional Commit PRs to `main` lets Release Please maintain `CHANGELOG.md` and cut releases; `.github/workflows/release.yml` then builds and uploads `Notes-Setup.exe`, standalone `notes.exe`, and `SHA256SUMS.txt`.
+Merging Conventional Commit PRs to `main` lets Release Please maintain `CHANGELOG.md` and cut releases. The release workflow builds and uploads `Notes-Setup.exe`, `notes.exe`, `notes-mcp.exe`, and `SHA256SUMS.txt`.
 
 ## Layout
 
