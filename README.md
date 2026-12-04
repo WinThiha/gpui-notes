@@ -33,6 +33,8 @@ For a PowerShell installation, save and run [install.ps1](install.ps1). The scri
 |---|---|
 | `.\install.ps1 -Hotkey 'Ctrl+Alt+J'` | Use another shortcut key (`-Hotkey ''` for none) |
 | `.\install.ps1 -Startup` | Start Notes minimized when Windows starts |
+| `.\install.ps1 -McpClients detected` | Register `notes-mcp` in detected AI clients (or pass a list like `claude-desktop,cursor`) |
+| `.\install.ps1 -McpReadOnly` | Combine with `-McpClients` to register `notes-mcp` with `--read-only` |
 | `.\install.ps1 -Uninstall` | Remove the app, its shortcut and its Windows startup entry. Your notes are kept. |
 | `.\install.ps1 -Build` | Build from the source folder and install that (see [Build](#build)) |
 
@@ -48,22 +50,40 @@ For a PowerShell installation, save and run [install.ps1](install.ps1). The scri
 
 ## AI Agent / MCP Support
 
-`notes-mcp.exe` is a local MCP server that clients launch over standard input and output. The Windows installer places it next to `notes.exe`. It is also available as a standalone release asset.
+`notes-mcp.exe` is a local MCP server that clients launch over standard input and output. The Windows installer places it next to `notes.exe` and offers optional checkboxes under **AI / MCP integrations** to register it automatically. It is also available as a standalone release asset.
+
+Supported clients: `claude-desktop`, `claude-code`, `cursor`, `antigravity`, `codex`, and `opencode`.
+
+### Quick setup
+
+```powershell
+$notesMcp = Join-Path $env:LOCALAPPDATA 'Programs\Notes\notes-mcp.exe'
+
+# See which clients are detected or already configured
+& $notesMcp --list-clients
+
+# Register in all detected clients (read-write by default)
+& $notesMcp --install detected
+
+# Or pick specific clients, a custom folder, or read-only mode
+& $notesMcp --install claude-desktop,cursor,codex --root 'D:\My Notes' --read-only
+
+# Remove the registration later
+& $notesMcp --uninstall claude-desktop
+```
+
+### Manual configuration
 
 - `--root "D:\My Notes"` selects the notes folder. Use the same folder you open in Notes.
 - `--read-only` limits MCP clients to read operations. Omit it to allow writes.
 - `--print-config` prints the JSON configuration for the selected executable, folder, and mode.
-
-Run these commands in PowerShell. Replace `D:\My Notes` with your notes folder and adjust `$notesMcp` if you downloaded the standalone executable.
 
 ```powershell
 $notesMcp = Join-Path $env:LOCALAPPDATA 'Programs\Notes\notes-mcp.exe'
 & $notesMcp --root 'D:\My Notes' --read-only --print-config
 ```
 
-Merge the printed `mcpServers.notes` entry into the configuration for Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`) or Cursor (`.cursor/mcp.json` in your project). [Claude Desktop setup](https://py.sdk.modelcontextprotocol.io/get-started/real-host/#claude-desktop) · [Cursor setup](https://cursor.com/guides/coding-agent-mcp#how-to-add-an-mcp-server-in-cursor)
-
-For Claude Code, register the server from the same PowerShell session. [Claude Code setup](https://code.claude.com/docs/en/mcp#option-3-add-a-local-stdio-server)
+Merge the printed `mcpServers.notes` entry into your client's config, or register in Claude Code with:
 
 ```powershell
 claude mcp add --transport stdio notes -- "$notesMcp" --root 'D:\My Notes' --read-only

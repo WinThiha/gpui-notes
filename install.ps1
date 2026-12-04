@@ -4,6 +4,8 @@
 #   install.ps1 -Build          build from this source folder and install that
 #   install.ps1 -Hotkey ''      no shortcut key (default: Ctrl+Alt+N)
 #   install.ps1 -Startup        start Notes minimized when Windows starts
+#   install.ps1 -McpClients ... register notes-mcp in AI clients (e.g. detected, claude-code,cursor)
+#   install.ps1 -McpReadOnly    register notes-mcp with --read-only
 #   install.ps1 -Uninstall      remove the app and its shortcut (notes are kept)
 #
 # Afterwards press the shortcut key anywhere, or press Win and type "Notes".
@@ -11,7 +13,9 @@ param(
     [switch]$Build,
     [switch]$Uninstall,
     [string]$Hotkey = 'Ctrl+Alt+N',
-    [switch]$Startup
+    [switch]$Startup,
+    [string[]]$McpClients,
+    [switch]$McpReadOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -116,3 +120,15 @@ if ($Startup) {
 
 Write-Host "Notes is installed. Find it in the Start menu$(if ($Hotkey) { ", or press $Hotkey" })."
 if ($Startup) { Write-Host 'Notes will start minimized when Windows starts.' }
+if ($hasMcp) {
+    if ($McpClients -and $McpClients.Count -gt 0) {
+        $mcpArgs = @('--install', ($McpClients -join ','))
+        if ($McpReadOnly) { $mcpArgs += '--read-only' }
+        & $mcpExe @mcpArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "MCP registration failed for one or more clients (exit code $LASTEXITCODE). Review the errors above."
+        }
+    } else {
+        Write-Host "To connect AI clients via MCP, run: `"$mcpExe`" --install detected"
+    }
+}

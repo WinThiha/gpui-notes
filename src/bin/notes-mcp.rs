@@ -1,6 +1,10 @@
 use std::{env, fs, io, path::PathBuf, process::ExitCode};
 
-use notes::{mcp::Server, store::Store};
+use notes::{
+    mcp::Server,
+    mcp_install::{self, Client},
+    store::Store,
+};
 use serde_json::{Value, json};
 
 fn main() -> ExitCode {
@@ -18,6 +22,9 @@ fn run() -> io::Result<()> {
     let mut root = None;
     let mut read_only = false;
     let mut print_config = false;
+    let mut list_clients = false;
+    let mut install_clients = Vec::new();
+    let mut uninstall_clients = Vec::new();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--root") => {
@@ -29,9 +36,26 @@ fn run() -> io::Result<()> {
             }
             Some("--read-only") => read_only = true,
             Some("--print-config") => print_config = true,
+            Some("--list-clients") => list_clients = true,
+            Some("--install") => {
+                let client = args
+                    .next()
+                    .and_then(|val| val.into_string().ok())
+                    .filter(|val| !val.trim().is_empty())
+                    .ok_or_else(|| io::Error::other("--install requires a client name (or 'detected' / 'all')"))?;
+                install_clients.push(client);
+            }
+            Some("--uninstall") => {
+                let client = args
+                    .next()
+                    .and_then(|val| val.into_string().ok())
+                    .filter(|val| !val.trim().is_empty())
+                    .ok_or_else(|| io::Error::other("--uninstall requires a client name (or 'all')"))?;
+                uninstall_clients.push(client);
+            }
             Some("--help" | "-h") => {
                 println!(
-                    "Usage: notes-mcp [--root PATH] [--read-only] [--print-config]\n       notes-mcp --help | --version"
+                    "Usage: notes-mcp [--root PATH] [--read-only] [--print-config]\n       notes-mcp --install <CLIENT[,...]|detected|all> [--root PATH] [--read-only]\n       notes-mcp --uninstall <CLIENT[,...]|all>\n       notes-mcp --list-clients\n       notes-mcp --help | --version\n\nClients: claude-desktop, claude-code, cursor, antigravity, codex, opencode"
                 );
                 return Ok(());
             }
@@ -48,24 +72,103 @@ fn run() -> io::Result<()> {
         }
     }
 
+    if !install_clients.is_empty() && !uninstall_clients.is_empty() {
+        return Err(io::Error::other("Cannot combine --install and --uninstall"));
+    }
+
+    if list_clients {
+        for client in Client::ALL {
+            let status = if client.is_installed() {
+                "installed"
+            } else if client.is_detected() {
+                "detected"
+            } else {
+                "not found"
+            };
+            let path = client
+                .config_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "(unavailable)".into());
+            println!("{:<15} {:<10} {}", client.id(), status, path);
+        }
+        return Ok(());
+    }
+
+    if !install_clients.is_empty() {
+        let targets = mcp_install::resolve_clients(&install_clients)?;
+        if targets.is_empty() {
+            println!("No supported MCP clients detected.");
+            return Ok(());
+        }
+        let (command, server_args) = server_command_and_args(root.as_deref(), read_only)?;
+        let mut failed = Vec::new();
+        for client in targets {
+            match mcp_install::install_client(client, &command, &server_args) {
+                Ok(path) => {
+                    println!(
+                        "Installed notes MCP for {} ({})",
+                        client.display_name(),
+                        path.display()
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Failed to install notes MCP for {}: {err}",
+                        client.display_name()
+                    );
+                    failed.push(client.id());
+                }
+            }
+        }
+        if !failed.is_empty() {
+            return Err(io::Error::other(format!(
+                "MCP install failed for: {}",
+                failed.join(", ")
+            )));
+        }
+        return Ok(());
+    }
+
+    if !uninstall_clients.is_empty() {
+        let targets = mcp_install::resolve_clients(&uninstall_clients)?;
+        let mut failed = Vec::new();
+        for client in targets {
+            match mcp_install::uninstall_client(client) {
+                Ok((path, true)) => {
+                    println!(
+                        "Removed notes MCP from {} ({})",
+                        client.display_name(),
+                        path.display()
+                    );
+                }
+                Ok((path, false)) => {
+                    println!(
+                        "notes MCP was not configured for {} ({})",
+                        client.display_name(),
+                        path.display()
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Failed to remove notes MCP for {}: {err}",
+                        client.display_name()
+                    );
+                    failed.push(client.id());
+                }
+            }
+        }
+        if !failed.is_empty() {
+            return Err(io::Error::other(format!(
+                "MCP uninstall failed for: {}",
+                failed.join(", ")
+            )));
+        }
+        return Ok(());
+    }
+
     if print_config {
-        let mut args = Vec::new();
-        if let Some(root) = root {
-            let root = std::path::absolute(root)?;
-            args.extend([
-                "--root".into(),
-                root.into_os_string()
-                    .into_string()
-                    .map_err(|_| io::Error::other("--root cannot be represented in JSON"))?,
-            ]);
-        }
-        if read_only {
-            args.push("--read-only".into());
-        }
-        let command = env::current_exe()?;
-        let config = json!({"mcpServers": {"notes": {"command": command.to_str()
-            .ok_or_else(|| io::Error::other("Executable path cannot be represented in JSON"))?,
-            "args": args}}});
+        let (command, server_args) = server_command_and_args(root.as_deref(), read_only)?;
+        let config = json!({"mcpServers": {"notes": {"command": command, "args": server_args}}});
         println!("{}", serde_json::to_string_pretty(&config)?);
         return Ok(());
     }
@@ -75,6 +178,30 @@ fn run() -> io::Result<()> {
         .ok_or_else(|| io::Error::other("Set --root or NOTES_ROOT to a notes folder"))?;
     let store = Store::open(root)?;
     Server::new(store, read_only).serve(io::stdin().lock(), io::stdout().lock())
+}
+
+fn server_command_and_args(
+    root: Option<&std::path::Path>,
+    read_only: bool,
+) -> io::Result<(String, Vec<String>)> {
+    let mut args = Vec::new();
+    if let Some(root) = root {
+        let root = std::path::absolute(root)?;
+        args.extend([
+            "--root".into(),
+            root.into_os_string()
+                .into_string()
+                .map_err(|_| io::Error::other("--root cannot be represented in JSON"))?,
+        ]);
+    }
+    if read_only {
+        args.push("--read-only".into());
+    }
+    let command = env::current_exe()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::other("Executable path cannot be represented in JSON"))?;
+    Ok((command, args))
 }
 
 fn default_root() -> Option<PathBuf> {
