@@ -29,6 +29,35 @@ fn block(text: &str, sel: &Range<usize>) -> Range<usize> {
     line_start(text, sel.start)..line_end(text, end)
 }
 
+pub fn extract_task_lines(text: &str, sel: Range<usize>) -> Vec<String> {
+    text[block(text, &sel)]
+        .lines()
+        .map(|line| {
+            let mut body = line.trim();
+            let bytes = body.as_bytes();
+            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+            let marker = match bytes {
+                [b'-' | b'*' | b'+', ..] => 1,
+                _ if digits > 0 && matches!(bytes.get(digits), Some(b'.' | b')')) => digits + 1,
+                _ => 0,
+            };
+            if marker > 0
+                && (body.len() == marker || body[marker..].starts_with(char::is_whitespace))
+            {
+                body = body[marker..].trim_start();
+            }
+            if matches!(body.as_bytes(), [b'[', b' ' | b'x' | b'X' | b'-', b']', ..])
+                && (body.len() == 3 || body[3..].starts_with(char::is_whitespace))
+            {
+                body = body[3..].trim_start();
+            }
+            body
+        })
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn shift(sel: &Range<usize>, by: isize) -> Range<usize> {
     (sel.start as isize + by) as usize..(sel.end as isize + by) as usize
 }
@@ -259,4 +288,30 @@ pub fn next_occurrence(text: &str, sel: Range<usize>) -> Option<Range<usize>> {
         .map(|i| sel.end + i)
         .or_else(|| text[..sel.start].find(needle))?;
     Some(found..found + needle.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_selected_lines_without_list_or_checkbox_prefixes() {
+        let text = "before\r\n - [ ] one \r\n* [X] two\r\n+ three\r\n12. [-] four\r\n[x] five\r\n\r\n- [ ]\r\nafter";
+        let start = text.find("one").unwrap();
+        let end = text.find("after").unwrap();
+        assert_eq!(
+            extract_task_lines(text, start..end),
+            ["one", "two", "three", "four", "five"]
+        );
+    }
+
+    #[test]
+    fn extracts_current_line_and_keeps_non_marker_prefixes() {
+        let text = "-word\n[x]word\n1.partial";
+        assert_eq!(extract_task_lines(text, 2..2), ["-word"]);
+        assert_eq!(
+            extract_task_lines(text, 0..text.len()),
+            ["-word", "[x]word", "1.partial"]
+        );
+    }
 }

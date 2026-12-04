@@ -1,8 +1,11 @@
-//! User preferences persisted in `%APPDATA%\Notes\settings.json`.
+//! User preferences persisted in `%APPDATA%\Notes\settings.json`
+//! and Windows logon startup registration.
 
 use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::fs;
 use std::io::{self, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +35,106 @@ impl ThemePreference {
             Self::System => "System",
             Self::Light => "Light",
             Self::Dark => "Dark",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseAction {
+    #[default]
+    Tray,
+    Quit,
+}
+
+impl CloseAction {
+    pub const ALL: [Self; 2] = [Self::Tray, Self::Quit];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tray => "Hide to tray",
+            Self::Quit => "Quit",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinimizeAction {
+    #[default]
+    Tray,
+    Taskbar,
+}
+
+impl MinimizeAction {
+    pub const ALL: [Self; 2] = [Self::Tray, Self::Taskbar];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tray => "Hide to tray",
+            Self::Taskbar => "Taskbar",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayClick {
+    #[default]
+    Toggle,
+    Show,
+    DoubleClick,
+}
+
+impl TrayClick {
+    pub const ALL: [Self; 3] = [Self::Toggle, Self::Show, Self::DoubleClick];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Toggle => "Toggle",
+            Self::Show => "Show",
+            Self::DoubleClick => "Double-click",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelaunchAction {
+    #[default]
+    Focus,
+    Toggle,
+}
+
+impl RelaunchAction {
+    pub const ALL: [Self; 2] = [Self::Focus, Self::Toggle];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Focus => "Focus",
+            Self::Toggle => "Toggle",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TraySettings {
+    pub tray_enabled: bool,
+    pub close_action: CloseAction,
+    pub minimize_action: MinimizeAction,
+    pub tray_click: TrayClick,
+    pub relaunch_action: RelaunchAction,
+}
+
+impl Default for TraySettings {
+    fn default() -> Self {
+        Self {
+            tray_enabled: true,
+            close_action: CloseAction::default(),
+            minimize_action: MinimizeAction::default(),
+            tray_click: TrayClick::default(),
+            relaunch_action: RelaunchAction::default(),
         }
     }
 }
@@ -91,6 +194,7 @@ pub struct Settings {
     pub general: GeneralSettings,
     pub appearance: AppearanceSettings,
     pub editor: EditorSettings,
+    pub tray: TraySettings,
     /// Only overrides from the built-in defaults.
     /// Absent key = use defaults; empty Vec = explicitly unbound.
     pub shortcuts: BTreeMap<String, Vec<String>>,
@@ -103,6 +207,7 @@ impl Default for Settings {
             general: GeneralSettings::default(),
             appearance: AppearanceSettings::default(),
             editor: EditorSettings::default(),
+            tray: TraySettings::default(),
             shortcuts: BTreeMap::new(),
         }
     }
@@ -229,6 +334,146 @@ pub fn save_to(path: &Path, settings: &Settings) -> io::Result<()> {
     Ok(())
 }
 
+const HKCU: *mut c_void = 0x8000_0001_u32 as i32 as isize as *mut c_void;
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "GpuiNotes";
+const REG_SZ: u32 = 1;
+const REG_EXPAND_SZ: u32 = 2;
+const REG_MULTI_SZ: u32 = 7;
+const RRF_RT_ANY_NOEXPAND: u32 = 0x1000_ffff;
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+const ERROR_PATH_NOT_FOUND: i32 = 3;
+const KEY_SET_VALUE: u32 = 0x0002;
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegGetValueW(
+        key: *mut c_void,
+        subkey: *const u16,
+        value: *const u16,
+        flags: u32,
+        kind: *mut u32,
+        data: *mut c_void,
+        size: *mut u32,
+    ) -> i32;
+    fn RegCreateKeyExW(
+        key: *mut c_void,
+        subkey: *const u16,
+        reserved: u32,
+        class: *mut u16,
+        options: u32,
+        access: u32,
+        security: *const c_void,
+        result: *mut *mut c_void,
+        disposition: *mut u32,
+    ) -> i32;
+    fn RegSetValueExW(
+        key: *mut c_void,
+        value: *const u16,
+        reserved: u32,
+        kind: u32,
+        data: *const u8,
+        size: u32,
+    ) -> i32;
+    fn RegDeleteKeyValueW(key: *mut c_void, subkey: *const u16, value: *const u16) -> i32;
+    fn RegCloseKey(key: *mut c_void) -> i32;
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+pub fn is_startup_enabled() -> bool {
+    let (key, value) = (wide(RUN_KEY), wide(RUN_VALUE));
+    let mut kind = 0;
+    let mut size = 0;
+    // SAFETY: the names are NUL-terminated and the output pointers are writable.
+    unsafe {
+        if RegGetValueW(
+            HKCU,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_ANY_NOEXPAND,
+            &mut kind,
+            std::ptr::null_mut(),
+            &mut size,
+        ) != 0
+            || size == 0
+        {
+            return false;
+        }
+        if !matches!(kind, REG_SZ | REG_EXPAND_SZ | REG_MULTI_SZ) {
+            return true;
+        }
+        // Allow space for terminators RegGetValueW adds to malformed strings.
+        let mut data = vec![0u16; (size as usize).div_ceil(2) + 2];
+        size = (data.len() * 2) as u32;
+        RegGetValueW(
+            HKCU,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_ANY_NOEXPAND,
+            std::ptr::null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut size,
+        ) == 0
+            && data[0] != 0
+    }
+}
+
+pub fn set_startup_enabled(enabled: bool) -> io::Result<()> {
+    let (key, value) = (wide(RUN_KEY), wide(RUN_VALUE));
+    let status = if enabled {
+        let exe = std::env::current_exe()?;
+        let command: Vec<u16> = "\""
+            .encode_utf16()
+            .chain(exe.as_os_str().encode_wide())
+            .chain("\" --minimized".encode_utf16())
+            .chain([0])
+            .collect();
+        let mut run_key = std::ptr::null_mut();
+        // SAFETY: the names and command buffers live through the calls. A successful
+        // creation provides a handle which is closed once after the write.
+        unsafe {
+            let status = RegCreateKeyExW(
+                HKCU,
+                key.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut run_key,
+                std::ptr::null_mut(),
+            );
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(status));
+            }
+            let status = RegSetValueExW(
+                run_key,
+                value.as_ptr(),
+                0,
+                REG_SZ,
+                command.as_ptr().cast(),
+                (command.len() * 2) as u32,
+            );
+            RegCloseKey(run_key);
+            status
+        }
+    } else {
+        // SAFETY: both names are NUL-terminated and live through the call.
+        match unsafe { RegDeleteKeyValueW(HKCU, key.as_ptr(), value.as_ptr()) } {
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => 0,
+            status => status,
+        }
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +487,11 @@ mod tests {
         settings.appearance.theme = ThemePreference::Dark;
         settings.editor.font_size = 99;
         settings.editor.autosave_delay_ms = 50;
+        settings.tray.tray_enabled = false;
+        settings.tray.close_action = CloseAction::Quit;
+        settings.tray.minimize_action = MinimizeAction::Taskbar;
+        settings.tray.tray_click = TrayClick::DoubleClick;
+        settings.tray.relaunch_action = RelaunchAction::Toggle;
         settings.shortcuts.insert(
             "quick_open".into(),
             vec!["ctrl-p".into(), "ctrl-shift-f".into(), "ctrl-k".into()],
@@ -253,6 +503,7 @@ mod tests {
         assert_eq!(loaded.appearance.theme, ThemePreference::Dark);
         assert_eq!(loaded.editor.font_size, MAX_FONT_SIZE);
         assert_eq!(loaded.editor.autosave_delay_ms, 200);
+        assert_eq!(loaded.tray, settings.tray);
         assert_eq!(
             loaded.shortcuts.get("quick_open").unwrap(),
             &vec!["ctrl-p".to_string(), "ctrl-shift-f".to_string()]
@@ -270,6 +521,7 @@ mod tests {
         assert_eq!(loaded.appearance.theme, ThemePreference::Light);
         assert!(loaded.editor.soft_wrap);
         assert_eq!(loaded.editor.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(loaded.tray, TraySettings::default());
     }
 
     #[test]

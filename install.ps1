@@ -3,27 +3,53 @@
 #   install.ps1                 download the latest release and install it
 #   install.ps1 -Build          build from this source folder and install that
 #   install.ps1 -Hotkey ''      no shortcut key (default: Ctrl+Alt+N)
+#   install.ps1 -Startup        start Notes minimized when Windows starts
 #   install.ps1 -Uninstall      remove the app and its shortcut (notes are kept)
 #
 # Afterwards press the shortcut key anywhere, or press Win and type "Notes".
 param(
     [switch]$Build,
     [switch]$Uninstall,
-    [string]$Hotkey = 'Ctrl+Alt+N'
+    [string]$Hotkey = 'Ctrl+Alt+N',
+    [switch]$Startup
 )
 
 $ErrorActionPreference = 'Stop'
 $dir = Join-Path $env:LOCALAPPDATA 'Programs\Notes'
 $exe = Join-Path $dir 'notes.exe'
 $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Notes.lnk'
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+
+function Stop-RunningNotes {
+    if (-not (Test-Path -LiteralPath $exe)) { return }
+
+    $quitDir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+    $quitArgFile = Join-Path $quitDir '--quit-all'
+    try {
+        New-Item -ItemType Directory -Path $quitDir | Out-Null
+        # Older versions would open --quit-all as a folder. A file blocks that.
+        New-Item -ItemType File -Path $quitArgFile | Out-Null
+        Start-Process -FilePath $exe -ArgumentList '--quit-all' -WorkingDirectory $quitDir -WindowStyle Hidden -ErrorAction SilentlyContinue
+
+        $deadline = [DateTime]::UtcNow.AddSeconds(3)
+        while (Get-Process -Name notes -ErrorAction SilentlyContinue | Where-Object Path -EQ $exe) {
+            if ([DateTime]::UtcNow -ge $deadline) { break }
+            Start-Sleep -Milliseconds 100
+        }
+    } finally {
+        Remove-Item -LiteralPath $quitArgFile, $quitDir -ErrorAction SilentlyContinue
+    }
+}
 
 if ($Uninstall) {
+    Stop-RunningNotes
     Remove-Item $link -ErrorAction SilentlyContinue
     try {
         if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
     } catch {
         throw "Could not remove $dir. Close Notes and run this again."
     }
+    Remove-ItemProperty -LiteralPath $runKey -Name GpuiNotes -ErrorAction SilentlyContinue
     Write-Host 'Notes is removed. Your notes folder was not touched.'
     return
 }
@@ -40,6 +66,7 @@ if ($Build) {
     $ProgressPreference = 'SilentlyContinue'
     Invoke-WebRequest $url -OutFile $new -UseBasicParsing
 }
+Stop-RunningNotes
 try {
     Move-Item $new $exe -Force
 } catch {
@@ -54,4 +81,10 @@ $shortcut.Description = 'Notes'
 $shortcut.Hotkey = $Hotkey
 $shortcut.Save()
 
+if ($Startup) {
+    if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey | Out-Null }
+    New-ItemProperty -LiteralPath $runKey -Name GpuiNotes -PropertyType String -Value "`"$exe`" --minimized" -Force | Out-Null
+}
+
 Write-Host "Notes is installed. Find it in the Start menu$(if ($Hotkey) { ", or press $Hotkey" })."
+if ($Startup) { Write-Host 'Notes will start minimized when Windows starts.' }

@@ -48,6 +48,7 @@ actions!(
         GoToLine,
         SaveNow,
         CloseNote,
+        QuitApp,
         ToggleSidebar,
         ToggleList,
         ToggleZen,
@@ -203,6 +204,15 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         defaults: &["ctrl-w"],
         action_name: || CloseNote.name(),
         build_binding: |k, ctx| KeyBinding::new(k, CloseNote, ctx),
+    },
+    ShortcutSpec {
+        id: "quit_app",
+        label: "Quit app",
+        category: ShortcutCategory::NotesAndFiles,
+        context: None,
+        defaults: &["ctrl-q"],
+        action_name: || QuitApp.name(),
+        build_binding: |k, ctx| KeyBinding::new(k, QuitApp, ctx),
     },
     // View
     ShortcutSpec {

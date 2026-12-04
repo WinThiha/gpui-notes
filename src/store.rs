@@ -9,7 +9,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::tasks::{self, NoteTask};
+use crate::tasks::{self, NoteTask, SimpleDate, TaskStatus};
+
+pub fn is_tasks_folder(folder: &str) -> bool {
+    folder
+        .split('/')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Tasks"))
+}
 
 pub struct Note {
     pub path: PathBuf,
@@ -27,6 +34,10 @@ pub struct Note {
 }
 
 impl Note {
+    pub fn is_task_note(&self) -> bool {
+        is_tasks_folder(&self.folder)
+    }
+
     fn load(root: &Path, path: PathBuf) -> Option<Note> {
         let raw = fs::read(&path).ok()?;
         let modified = fs::metadata(&path)
@@ -111,13 +122,15 @@ impl Store {
     pub fn folders(&self) -> Vec<String> {
         let mut set = std::collections::BTreeSet::new();
         collect_dirs(&self.root, &self.root, &mut set);
-        set.into_iter().collect()
+        set.into_iter()
+            .filter(|folder| !is_tasks_folder(folder))
+            .collect()
     }
 
     /// Every tag with the number of notes using it, sorted by name.
     pub fn tags(&self) -> Vec<(String, usize)> {
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for note in &self.notes {
+        for note in self.notes.iter().filter(|note| !note.is_task_note()) {
             for tag in &note.tags {
                 *counts.entry(tag).or_default() += 1;
             }
@@ -125,13 +138,58 @@ impl Store {
         counts.into_iter().map(|(t, c)| (t.to_string(), c)).collect()
     }
 
+    pub fn note_count(&self) -> usize {
+        self.notes
+            .iter()
+            .filter(|note| !note.is_task_note())
+            .count()
+    }
+
+    pub fn task_notes(&self) -> Vec<usize> {
+        let mut indices: Vec<_> = self
+            .notes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, note)| note.is_task_note().then_some(index))
+            .collect();
+        indices.sort_by(|&a, &b| {
+            let (a, b) = (&self.notes[a], &self.notes[b]);
+            let is_inbox = |note: &Note| {
+                note.folder.eq_ignore_ascii_case("Tasks")
+                    && note.title.eq_ignore_ascii_case("Inbox")
+            };
+            is_inbox(b)
+                .cmp(&is_inbox(a))
+                .then_with(|| b.modified.cmp(&a.modified))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        indices
+    }
+
     /// Full-text search. Every whitespace-separated term must appear in the
     /// title or the content. Title matches come first, then newest first.
     /// `folder` and `tag` narrow the result when set.
     pub fn search(&self, query: &str, folder: Option<&str>, tag: Option<&str>) -> Vec<SearchHit> {
+        self.search_notes(query, folder, tag, folder.is_some())
+    }
+
+    pub fn search_all(&self, query: &str) -> Vec<SearchHit> {
+        self.search_notes(query, None, None, true)
+    }
+
+    fn search_notes(
+        &self,
+        query: &str,
+        folder: Option<&str>,
+        tag: Option<&str>,
+        include_tasks: bool,
+    ) -> Vec<SearchHit> {
         let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         let mut hits: Vec<(bool, SearchHit)> = Vec::new();
         for (index, note) in self.notes.iter().enumerate() {
+            if !include_tasks && note.is_task_note() {
+                continue;
+            }
             if let Some(folder) = folder {
                 let inside = note.folder == folder
                     || note
@@ -187,8 +245,8 @@ impl Store {
         Some(start..end)
     }
 
-    /// Fuzzy match on titles for the quick switcher, best match first.
-    pub fn fuzzy_titles(&self, query: &str) -> Vec<usize> {
+    /// Fuzzy match on titles across notes and tasks for the quick switcher, best match first.
+    pub fn fuzzy_titles_all(&self, query: &str) -> Vec<usize> {
         let query = query.trim().to_lowercase();
         let mut scored: Vec<(i32, usize)> = self
             .notes
@@ -208,11 +266,15 @@ impl Store {
         fs::create_dir_all(&dir)?;
         let mut path = dir.join(format!("{name}.md"));
         let mut n = 2;
-        while path.exists() {
+        loop {
+            match fs::File::create_new(&path) {
+                Ok(_) => break,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists || path.exists() => {}
+                Err(err) => return Err(err),
+            }
             path = dir.join(format!("{name} {n}.md"));
             n += 1;
         }
-        fs::write(&path, "")?;
         if let Some(note) = Note::load(&self.root, path.clone()) {
             self.notes.insert(0, note);
         }
@@ -229,6 +291,93 @@ impl Store {
             return Ok(());
         }
         fs::create_dir_all(self.root.join(clean.join("/")))
+    }
+
+    fn tasks_dir(&self) -> io::Result<PathBuf> {
+        let default = self.root.join("Tasks");
+        let mut matching = None;
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.eq_ignore_ascii_case(std::ffi::OsStr::new("Tasks")) && entry.path().is_dir() {
+                if name == "Tasks" {
+                    return Ok(default);
+                }
+                matching = Some(entry.path());
+            }
+        }
+        if let Some(path) = matching {
+            return Ok(path);
+        }
+        fs::create_dir_all(&default)?;
+        Ok(default)
+    }
+
+    pub fn ensure_inbox(&mut self) -> io::Result<PathBuf> {
+        let dir = self.tasks_dir()?;
+        let mut path = dir.join("Inbox.md");
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .eq_ignore_ascii_case(std::ffi::OsStr::new("Inbox.md"))
+                && entry.path().is_file()
+            {
+                path = entry.path();
+                break;
+            }
+        }
+        if !path.is_file() {
+            match fs::File::create_new(&path) {
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists && path.is_file() => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if self.index_of(&path).is_none() {
+            self.add_loaded(path.clone());
+        }
+        Ok(path)
+    }
+
+    pub fn create_task_list(&mut self, name: &str) -> io::Result<PathBuf> {
+        let dir = self.tasks_dir()?;
+        let folder = dir
+            .file_name()
+            .expect("Tasks directory has a name")
+            .to_string_lossy();
+        self.create(&folder, name)
+    }
+
+    pub fn append_tasks(&mut self, path: &Path, lines: &[String]) -> io::Result<usize> {
+        let mut lines = lines
+            .iter()
+            .flat_map(|line| line.lines())
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .peekable();
+        if lines.peek().is_none() {
+            return Ok(0);
+        }
+        let i = self.index_of(path).ok_or_else(stale_task)?;
+        let revision = Arc::clone(&self.notes[i].revision);
+        let newline: &[u8] = if self.notes[i].crlf { b"\r\n" } else { b"\n" };
+        let trailing_newline = revision.is_empty() || revision.ends_with(b"\n");
+        let mut raw = revision.to_vec();
+        let mut count = 0;
+        for line in lines {
+            if !raw.is_empty() && !raw.ends_with(b"\n") {
+                raw.extend_from_slice(newline);
+            }
+            raw.extend_from_slice(b"- [ ] ");
+            raw.extend_from_slice(line.as_bytes());
+            count += 1;
+        }
+        if trailing_newline {
+            raw.extend_from_slice(newline);
+        }
+        self.write_checked(i, path, &revision, raw)?;
+        Ok(count)
     }
 
     /// Write new content for a note to disk and update the index.
@@ -270,8 +419,27 @@ impl Store {
         marker: Range<usize>,
         checked: bool,
     ) -> io::Result<()> {
+        self.set_task_status(
+            path,
+            revision,
+            marker,
+            if checked {
+                TaskStatus::Done
+            } else {
+                TaskStatus::Open
+            },
+        )
+    }
+
+    pub fn set_task_status(
+        &mut self,
+        path: &Path,
+        revision: &[u8],
+        marker: Range<usize>,
+        status: TaskStatus,
+    ) -> io::Result<()> {
         let (i, task) = self.resolve_task(path, revision, marker.clone())?;
-        if self.notes[i].tasks[task].checked == checked {
+        if self.notes[i].tasks[task].status == status {
             return Ok(());
         }
         let open = original_offset(revision, marker.start).ok_or_else(stale_task)?;
@@ -281,7 +449,64 @@ impl Store {
         }
         let mut raw = revision.to_vec();
         // A line break inside an open marker is also valid Markdown.
-        raw.splice(open + 1..close, [if checked { b'x' } else { b' ' }]);
+        let mark = match status {
+            TaskStatus::Open => b' ',
+            TaskStatus::Done => b'x',
+            TaskStatus::Dropped => b'-',
+        };
+        raw.splice(open + 1..close, [mark]);
+        self.write_checked(i, path, revision, raw)
+    }
+
+    pub fn set_task_defer(
+        &mut self,
+        path: &Path,
+        revision: &[u8],
+        marker: Range<usize>,
+        defer: Option<SimpleDate>,
+    ) -> io::Result<()> {
+        let (i, task_idx) = self.resolve_task(path, revision, marker.clone())?;
+        let start = original_end_offset(revision, marker.end).ok_or_else(stale_task)?;
+        let end = revision[start..]
+            .iter()
+            .position(|&b| matches!(b, b'\r' | b'\n'))
+            .map_or(revision.len(), |offset| start + offset);
+        let had_defer = self.notes[i].tasks[task_idx].defer.is_some();
+        let defer_tokens = self.notes[i].tasks[task_idx].defer_tokens.clone();
+        let mut tokens = Vec::with_capacity(defer_tokens.len());
+        for tok in defer_tokens {
+            let from = original_end_offset(revision, tok.start).ok_or_else(stale_task)?;
+            let to = original_end_offset(revision, tok.end).ok_or_else(stale_task)?;
+            let before = &self.notes[i].content[marker.end..tok.start];
+            let separator = original_end_offset(revision, marker.end + before.trim_end().len())
+                .ok_or_else(stale_task)?;
+            tokens.push((from..to, separator));
+        }
+        let mut raw = revision.to_vec();
+        if let Some(date) = defer {
+            let token = format!("defer:{}", date.format());
+            if let Some((first, _)) = tokens.first().cloned() {
+                for (dup, separator) in tokens.into_iter().skip(1).rev() {
+                    raw.drain(separator..dup.end);
+                }
+                raw.splice(first, token.bytes());
+            } else {
+                let at = start + revision[start..end].trim_ascii_end().len();
+                raw.splice(at..at, format!(" {token}").bytes());
+            }
+        } else {
+            if had_defer && tokens.is_empty() {
+                return Err(io::Error::other(
+                    "Could not clear the defer date on this task.",
+                ));
+            }
+            for (token, separator) in tokens.into_iter().rev() {
+                raw.drain(separator..token.end);
+            }
+        }
+        if raw == revision {
+            return Ok(());
+        }
         self.write_checked(i, path, revision, raw)
     }
 
@@ -1007,4 +1232,140 @@ fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
         score += 20;
     }
     Some(score - text.chars().count() as i32 / 8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separates_task_notes_from_notes_views_and_includes_them_in_unified_search() -> io::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().to_owned())?;
+        let note = store.create("TasksArchive", "Regular")?;
+        let task_list = store.create("tAsKs/Work", "Project")?;
+        let inbox = store.create("tAsKs", "iNbOx")?;
+        store.save(&note, "shared #notes")?;
+        store.save(&inbox, "shared #tasks")?;
+        store.save(&task_list, "shared #tasks")?;
+        assert_eq!(store.notes.len(), 3);
+        assert_eq!(store.note_count(), 1);
+        assert_eq!(store.folders(), ["TasksArchive"]);
+        assert_eq!(store.tags(), [("notes".to_owned(), 1)]);
+        let hits = store.search("shared", None, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(store.notes[hits[0].index].path, note);
+        assert_eq!(store.search("shared", Some("tAsKs"), None).len(), 2);
+        assert_eq!(store.search_all("shared").len(), 3);
+        assert_eq!(
+            store.fuzzy_titles_all("proj"),
+            [store.index_of(&task_list).unwrap()]
+        );
+        assert_eq!(
+            store.task_notes(),
+            [
+                store.index_of(&inbox).unwrap(),
+                store.index_of(&task_list).unwrap()
+            ]
+        );
+        assert_eq!(store.ensure_inbox()?, inbox);
+        Ok(())
+    }
+
+    #[test]
+    fn creates_inbox_once_and_appends_with_existing_line_endings() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().to_owned())?;
+        let inbox = store.ensure_inbox()?;
+        assert_eq!(inbox, dir.path().join("Tasks/Inbox.md"));
+        assert_eq!(store.ensure_inbox()?, inbox);
+        let list = store.create_task_list("Other")?;
+        assert_eq!(list, dir.path().join("Tasks/Other.md"));
+        let lines = [" first ".into(), " ".into(), "second".into()];
+        assert_eq!(store.append_tasks(&inbox, &lines)?, 2);
+        assert_eq!(fs::read(&inbox)?, b"- [ ] first\n- [ ] second\n");
+        for (before, after) in [
+            (
+                "Header\r\n\r\n- [ ] existing\r\n",
+                "Header\r\n\r\n- [ ] existing\r\n- [ ] first\r\n- [ ] second\r\n",
+            ),
+            (
+                "Header\r\n\r\n- [ ] existing",
+                "Header\r\n\r\n- [ ] existing\r\n- [ ] first\r\n- [ ] second",
+            ),
+        ] {
+            fs::write(&list, before)?;
+            store.reload();
+            assert_eq!(store.append_tasks(&list, &lines)?, 2);
+            assert_eq!(fs::read(&list)?, after.as_bytes());
+            assert_eq!(store.notes[store.index_of(&list).unwrap()].tasks.len(), 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn updates_status_and_defer_without_changing_other_bytes() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Checklist.md");
+        fs::write(&path, "Header\r\n\r\n- [ ] Café due:2027-01-01\r\n")?;
+        let mut store = Store::open(dir.path().to_owned())?;
+        let target = |store: &Store| {
+            let note = &store.notes[store.index_of(&path).unwrap()];
+            (Arc::clone(&note.revision), note.tasks[0].marker.clone())
+        };
+        let (stale, stale_marker) = target(&store);
+        for (status, marker_text) in [
+            (TaskStatus::Done, "[x]"),
+            (TaskStatus::Dropped, "[-]"),
+            (TaskStatus::Open, "[ ]"),
+        ] {
+            let (revision, marker) = target(&store);
+            store.set_task_status(&path, &revision, marker, status)?;
+            assert_eq!(store.notes[0].tasks[0].status, status);
+            assert_eq!(
+                fs::read_to_string(&path)?,
+                format!("Header\r\n\r\n- {marker_text} Café due:2027-01-01\r\n")
+            );
+        }
+        for (date, suffix) in [
+            (SimpleDate::parse("2026-12-08"), " defer:2026-12-08"),
+            (SimpleDate::parse("2026-12-09"), " defer:2026-12-09"),
+            (None, ""),
+        ] {
+            let (revision, marker) = target(&store);
+            store.set_task_defer(&path, &revision, marker, date)?;
+            assert_eq!(store.notes[0].tasks[0].defer, date);
+            assert_eq!(
+                fs::read_to_string(&path)?,
+                format!("Header\r\n\r\n- [ ] Café due:2027-01-01{suffix}\r\n")
+            );
+            if date.is_some() {
+                assert!(
+                    store
+                        .set_task_defer(&path, &stale, stale_marker.clone(), None)
+                        .is_err()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_a_task_addressable_when_its_only_date_is_cleared() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Checklist.md");
+        fs::write(&path, "- [ ] DEFER:2026-12-08")?;
+        let mut store = Store::open(dir.path().to_owned())?;
+        let note = &store.notes[0];
+        let revision = Arc::clone(&note.revision);
+        let marker = note.tasks[0].marker.clone();
+        store.set_task_defer(&path, &revision, marker.clone(), None)?;
+        assert_eq!(store.notes[0].tasks[0].label, "Untitled task");
+        let revision = Arc::clone(&store.notes[0].revision);
+        store.set_task_status(&path, &revision, marker, TaskStatus::Dropped)?;
+        assert_eq!(fs::read_to_string(&path)?, "- [-]");
+        assert!(store.notes[0].tasks[0].is_dropped());
+        Ok(())
+    }
 }
