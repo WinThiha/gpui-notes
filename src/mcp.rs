@@ -11,7 +11,7 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::{
-    store::{Note, Store, is_private_folder, is_revision_conflict},
+    store::{Note, Store, has_private_tag, is_private_folder, is_revision_conflict, reject_private_content},
     tasks::{NoteTask, SimpleDate, TaskStatus},
 };
 
@@ -422,26 +422,12 @@ impl Server {
         }
         let content = string(args, "content")?.unwrap_or("");
         check_size(content.len())?;
-        let target = self
-            .store
-            .resolve_new_note_rel(&folder, title, ext)
-            .map_err(io_error)?;
-        if let Some(i) = self.store.notes.iter().position(|note| {
-            note.path == target
-                || (cfg!(windows)
-                    && note
-                        .path
-                        .as_os_str()
-                        .eq_ignore_ascii_case(target.as_os_str()))
-        }) {
-            self.public_note(i)?;
-        }
+        reject_private_content(content).map_err(io_error)?;
         let path = self
             .store
             .create_with_content(&folder, title, ext, content)
             .map_err(io_error)?;
         let note = self.stored_note(&path)?;
-        // These fields are derived from the creation request, even if it adds a private tag.
         Ok(
             json!({"path":self.path(note),"title":note.title,"folder":note.folder,"revision":note.revision_hash}),
         )
@@ -461,6 +447,7 @@ impl Server {
             "update_note" => {
                 let content = required(args, "content")?;
                 check_size(encoded_len(content, uses_crlf(note)))?;
+                reject_private_content(content).map_err(io_error)?;
                 self.store
                     .save_checked_hash(&path, expected.unwrap(), content)
             }
@@ -504,18 +491,8 @@ impl Server {
                 }
             }
             "delete_note" => {
-                let trash = self.store.root.join(".trash");
-                match fs::symlink_metadata(&trash) {
-                    Ok(meta) if is_link(&meta) => return Err(error("Trash folder not allowed")),
-                    Ok(_) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(io_error(err)),
-                }
-                let raw = fs::read(&path).map_err(|_| error("Note not found"))?;
-                if raw.as_slice() != note.revision.as_ref() {
-                    return Err(self.conflict(&relative));
-                }
-                self.store.delete(&path)
+                let hash = expected.unwrap_or(&note.revision_hash).to_owned();
+                self.store.delete_checked(&path, &hash)
             }
             _ => unreachable!(),
         };
@@ -613,6 +590,9 @@ impl Server {
         if label.is_empty() || label.contains(['\r', '\n']) {
             return Err(error("Expected a nonempty single-line task label"));
         }
+        if has_private_tag(label) {
+            return Err(error("Task labels cannot include #private via MCP"));
+        }
         let status = task_status(args)?.unwrap_or(TaskStatus::Open);
         let defer = date(args, "defer")?;
         let due = date(args, "due")?;
@@ -678,7 +658,7 @@ impl Server {
         let relative = self.path(note);
         check_revision(note, &relative, Some(required(args, "revision")?))?;
         let path = note.path.clone();
-        let mut marker = marker_range(args, "marker_start", "marker_end")?
+        let marker = marker_range(args, "marker_start", "marker_end")?
             .ok_or_else(|| error("Expected both marker offsets"))?;
         let index = note
             .tasks
@@ -743,29 +723,10 @@ impl Server {
             0
         };
         check_size(revision.len() + growth)?;
-        let revision = if let Some(status) = status {
-            let result = self
-                .store
-                .set_task_status(&path, &revision, marker.clone(), status);
-            self.check_write(result, &relative)?;
-            let note = self.find_note(&relative)?;
-            marker = note
-                .tasks
-                .iter()
-                .find(|task| task.marker.start == marker.start)
-                .ok_or_else(|| error("Updated task not found"))?
-                .marker
-                .clone();
-            Arc::clone(&note.revision)
-        } else {
-            revision
-        };
-        if set_defer {
-            let result = self
-                .store
-                .set_task_defer(&path, &revision, marker.clone(), defer);
-            self.check_write(result, &relative)?;
-        }
+        let result = self.store.update_task(
+            &path, &revision, marker.clone(), status, set_defer.then_some(defer),
+        );
+        self.check_write(result, &relative)?;
         let note = self.find_note(&relative)?;
         let task = note
             .tasks

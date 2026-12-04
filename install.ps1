@@ -75,23 +75,31 @@ if ($Build) {
         $hasMcp = $true
     } catch {
         Remove-Item -LiteralPath $newMcp -ErrorAction SilentlyContinue
-        Write-Warning "Could not download notes-mcp.exe. $($_.Exception.Message)"
+        $response = $_.Exception.Response
+        if ($null -eq $response -or $response.StatusCode -ne [Net.HttpStatusCode]::NotFound) {
+            Remove-Item -LiteralPath $new -ErrorAction SilentlyContinue
+            throw "Could not download notes-mcp.exe. $($_.Exception.Message)"
+        }
+        if (Test-Path -LiteralPath $mcpExe) {
+            Remove-Item -LiteralPath $new -ErrorAction SilentlyContinue
+            throw 'This release does not include notes-mcp.exe, but it is already installed. Use a release that includes both executables.'
+        }
     }
 }
 Stop-RunningNotes
-try {
-    Move-Item $new $exe -Force
-} catch {
-    Remove-Item -LiteralPath $new, $newMcp -ErrorAction SilentlyContinue
-    throw 'Notes is running. Close it and run this again.'
-}
 if ($hasMcp) {
     try {
         Move-Item -LiteralPath $newMcp -Destination $mcpExe -Force
     } catch {
-        Remove-Item -LiteralPath $newMcp -ErrorAction SilentlyContinue
-        Write-Warning "Could not install notes-mcp.exe. Close any MCP clients using it and run the installer again."
+        Remove-Item -LiteralPath $new, $newMcp -ErrorAction SilentlyContinue
+        throw "Could not install notes-mcp.exe. Close any MCP clients using it and run install.ps1 again. $($_.Exception.Message)"
     }
+}
+try {
+    Move-Item -LiteralPath $new -Destination $exe -Force
+} catch {
+    Remove-Item -LiteralPath $new -ErrorAction SilentlyContinue
+    throw "Could not install notes.exe. Close Notes and run install.ps1 again. $($_.Exception.Message)"
 }
 
 $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)

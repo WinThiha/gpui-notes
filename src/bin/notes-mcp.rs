@@ -81,18 +81,14 @@ fn default_root() -> Option<PathBuf> {
     if let Some(root) = env::var_os("NOTES_ROOT").filter(|root| !root.is_empty()) {
         return Some(root.into());
     }
-    for variable in ["APPDATA", "LOCALAPPDATA"] {
-        let Some(base) = env::var_os(variable).filter(|base| !base.is_empty()) else {
-            continue;
-        };
+    let base = env::var_os("APPDATA")
+        .filter(|base| !base.is_empty())
+        .or_else(|| env::var_os("LOCALAPPDATA").filter(|base| !base.is_empty()));
+    if let Some(base) = base {
         let path = PathBuf::from(base).join("Notes").join("settings.json");
-        let Ok(raw) = fs::read(path) else { continue };
-        let Ok(settings) = serde_json::from_slice::<Value>(&raw) else {
-            continue;
-        };
-        if let Some(dir) = settings["general"]["notes_dir"]
-            .as_str()
-            .filter(|dir| !dir.is_empty())
+        if let Ok(raw) = fs::read(path)
+            && let Ok(settings) = serde_json::from_slice::<Value>(&raw)
+            && let Some(dir) = settings["general"]["notes_dir"].as_str().filter(|dir| !dir.is_empty())
         {
             return Some(dir.into());
         }

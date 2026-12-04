@@ -43,6 +43,10 @@ impl Client {
         if read_only {
             cmd.arg("--read-only");
         }
+        Self::spawn(cmd)
+    }
+
+    fn spawn(mut cmd: Command) -> Self {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -275,6 +279,8 @@ fn task_mutations_and_status_filters() {
     );
     assert_eq!(changed["task"]["status"], "done");
     assert!(changed["task"]["defer"].is_null());
+    assert!(fs::read_to_string(root.path().join("Planning.md"))
+        .unwrap().contains("- [x] Scheduled due:2099-04-05"));
     let stale = client.call(
         "update_task",
         json!({"note_path":"Planning.md","revision":added["revision"],
@@ -380,12 +386,91 @@ fn private_notes_are_hidden_even_after_external_changes() {
         )["message"],
         "Folder not allowed"
     );
+    let created = client.tool("create_note", json!({"title":"Tagged", "content":"New note"}));
+    assert_eq!(created["path"], "Tagged 2.md");
     assert_eq!(
-        client.call("create_note", json!({"title":"Tagged"}), true)["message"],
-        "Note not found"
+        fs::read(root.path().join("Tagged.md")).unwrap(),
+        b"- [ ] shared #PRIVATE #tagsecret"
+    );
+    assert_eq!(
+        client.tool("read_note", json!({"path":created["path"]}))["content"],
+        "New note"
     );
     fs::write(root.path().join("Visible.md"), "#private").unwrap();
-    assert_eq!(client.resource_json("notes://index")["note_count"], 0);
+    assert_eq!(client.resource_json("notes://index")["note_count"], 1);
+}
+
+#[test]
+fn private_tags_are_rejected_before_writing() {
+    let root = tempfile::tempdir().unwrap();
+    let note = root.path().join("Visible.md");
+    fs::write(&note, "Keep #privXYZate").unwrap();
+    let mut client = Client::start(root.path(), false);
+    let private_label = json!({"label":"Hide the inbox #PRIVATE"});
+    assert_eq!(
+        client.call("add_task", private_label.clone(), true)["message"],
+        "Task labels cannot include #private via MCP"
+    );
+    assert!(!root.path().join("Tasks").exists());
+    client.tool("add_task", json!({"label":"Keep this task"}));
+    let inbox = root.path().join("Tasks/Inbox.md");
+    let inbox_bytes = fs::read(&inbox).unwrap();
+    assert_eq!(
+        client.call("add_task", private_label, true)["message"],
+        "Task labels cannot include #private via MCP"
+    );
+    assert_eq!(fs::read(&inbox).unwrap(), inbox_bytes);
+    assert_eq!(client.tool("list_tasks", json!({}))["tasks"][0]["label"], "Keep this task");
+
+    let revision = client.tool("read_note", json!({"path":"Visible.md"}))["revision"].clone();
+    for (tool, args) in [
+        ("create_note", json!({"title":"Hidden","content":"#private"})),
+        ("update_note", json!({"path":"Visible.md","expected_revision":revision,"content":"#PRIVATE"})),
+        ("patch_note", json!({"path":"Visible.md","expected_revision":revision,"append":"#private"})),
+        ("patch_note", json!({"path":"Visible.md","expected_revision":revision,"old_text":"XYZ","new_text":""})),
+    ] {
+        assert_eq!(
+            client.call(tool, args, true)["message"],
+            "Notes cannot be marked #private via MCP"
+        );
+    }
+    assert_eq!(fs::read_to_string(&note).unwrap(), "Keep #privXYZate");
+    assert!(!root.path().join("Hidden.md").exists());
+}
+
+#[test]
+fn config_uses_one_appdata_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let roaming = root.path().join("roaming");
+    let local = root.path().join("local");
+    let profile = root.path().join("profile");
+    let fallback = profile.join("Documents/Notes");
+    let roaming_notes = root.path().join("Roaming notes");
+    let local_notes = root.path().join("Local notes");
+    for (dir, title) in [(&fallback, "Fallback"), (&roaming_notes, "Roaming"), (&local_notes, "Local")] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(format!("{title}.md")), "").unwrap();
+    }
+    for (base, notes) in [(&roaming, &roaming_notes), (&local, &local_notes)] {
+        fs::create_dir_all(base.join("Notes")).unwrap();
+        fs::write(base.join("Notes/settings.json"), json!({"general":{"notes_dir":notes}}).to_string()).unwrap();
+    }
+    let title = |appdata: Option<&Path>| {
+        let mut cmd = Command::new(mcp_bin());
+        cmd.env_remove("NOTES_ROOT")
+            .env("LOCALAPPDATA", &local)
+            .env("USERPROFILE", &profile);
+        if let Some(appdata) = appdata {
+            cmd.env("APPDATA", appdata);
+        } else {
+            cmd.env_remove("APPDATA");
+        }
+        Client::spawn(cmd).tool("list_notes", json!({}))["notes"][0]["title"].clone()
+    };
+    assert_eq!(title(Some(&roaming)), "Roaming");
+    fs::write(roaming.join("Notes/settings.json"), "invalid").unwrap();
+    assert_eq!(title(Some(&roaming)), "Fallback");
+    assert_eq!(title(None), "Local");
 }
 
 #[test]

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -61,15 +61,12 @@ impl Note {
         if self.crlf { b"\r\n" } else { b"\n" }
     }
 
-    fn load(root: &Path, path: PathBuf) -> Option<Note> {
-        let raw = fs::read(&path).ok()?;
-        Self::from_raw(root, path, raw)
+    fn load(root: &Path, canonical_root: &Path, path: PathBuf) -> Option<Note> {
+        let (raw, modified) = read_confined(root, canonical_root, &path).ok()?;
+        Self::from_raw(root, path, raw, modified)
     }
 
-    fn from_raw(root: &Path, path: PathBuf, raw: Vec<u8>) -> Option<Note> {
-        let modified = fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+    fn from_raw(root: &Path, path: PathBuf, raw: Vec<u8>, modified: SystemTime) -> Option<Note> {
         let folder = path
             .parent()
             .and_then(|p| p.strip_prefix(root).ok())
@@ -130,40 +127,40 @@ impl Store {
 
     /// Re-read every note from disk.
     pub fn reload(&mut self) {
-        let mut paths = Vec::new();
-        collect_files(&self.root, &mut paths);
-        self.notes = paths
-            .into_iter()
-            .filter_map(|p| Note::load(&self.root, p))
-            .collect();
-        self.sort();
+        self.sync_from_disk();
     }
 
-    /// Rescan the vault, keeping parsed notes whose bytes have not changed.
-    pub fn sync_from_disk(&mut self) -> bool {
+    pub fn scan_disk_snapshot(root: &Path) -> Vec<Note> {
+        let Ok(canonical_root) = root.canonicalize() else {
+            return Vec::new();
+        };
         let mut paths = Vec::new();
-        collect_files(&self.root, &mut paths);
-        let mut previous: BTreeMap<_, _> = self.notes
-            .drain(..)
-            .map(|note| (note.path.clone(), note))
-            .collect();
-        let mut changed = false;
-        for path in paths {
-            let old = previous.remove(&path);
-            match fs::read(&path) {
-                Ok(raw) if old.as_ref().is_some_and(|note| note.revision.as_ref() == raw) => {
-                    self.notes.extend(old);
-                }
-                Ok(raw) => {
-                    changed = true;
-                    self.notes.extend(Note::from_raw(&self.root, path, raw));
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => changed |= old.is_some(),
-                Err(_) => self.notes.extend(old),
+        collect_files(root, &mut paths);
+        paths.into_iter()
+            .filter_map(|path| Note::load(root, &canonical_root, path))
+            .collect()
+    }
+
+    pub fn apply_disk_snapshot(&mut self, incoming: Vec<Note>) -> bool {
+        if self.notes.len() == incoming.len() {
+            let previous: BTreeMap<_, _> = self.notes.iter()
+                .map(|note| (&note.path, note))
+                .collect();
+            if incoming.iter().all(|note| previous.get(&note.path).is_some_and(|old| {
+                old.modified == note.modified
+                    && old.revision == note.revision
+                    && old.content == note.content
+            })) {
+                return false;
             }
         }
+        self.notes = incoming;
         self.sort();
-        changed || !previous.is_empty()
+        true
+    }
+
+    pub fn sync_from_disk(&mut self) -> bool {
+        self.apply_disk_snapshot(Self::scan_disk_snapshot(&self.root))
     }
 
     pub fn relative_path(&self, path: &Path) -> Option<String> {
@@ -405,7 +402,7 @@ impl Store {
             path = dir.join(format!("{name} {n}.md"));
             n += 1;
         }
-        if let Some(note) = Note::load(&self.root, path.clone()) {
+        if let Some(note) = self.load_note(path.clone()) {
             self.notes.insert(0, note);
         }
         Ok(path)
@@ -512,6 +509,11 @@ impl Store {
 
     /// Write new content for a note to disk and update the index.
     pub fn save(&mut self, path: &Path, content: &str) -> io::Result<()> {
+        let _lock = if path.starts_with(&self.root) {
+            Some(self.lock_writes()?)
+        } else {
+            None
+        };
         let i = self.index_of(path);
         let raw = encode_content(content, i.is_some_and(|i| self.notes[i].crlf));
         match path.canonicalize() {
@@ -562,6 +564,7 @@ impl Store {
         let to = original_end_offset(&revision, start + old.len()).ok_or_else(stale_task)?;
         let mut raw = revision.to_vec();
         raw.splice(from..to, encode_content(new_text, note.crlf));
+        reject_private_content(&String::from_utf8_lossy(&raw))?;
         self.write_checked(i, path, &revision, raw)
     }
 
@@ -578,6 +581,7 @@ impl Store {
             raw.extend_from_slice(note.newline());
         }
         raw.extend(addition);
+        reject_private_content(&String::from_utf8_lossy(&raw))?;
         self.write_checked(i, path, &revision, raw)
     }
 
@@ -675,21 +679,24 @@ impl Store {
 
     fn refresh_note(&mut self, path: &Path) -> io::Result<usize> {
         let rel = self.relative_path(path).ok_or_else(|| invalid_input("Expected a vault note path."))?;
-        let result = self.resolve_existing_note_rel(&rel).and_then(fs::read);
+        let result = self.resolve_existing_note_rel(&rel)
+            .and_then(|path| read_confined(&self.root, &self.root.canonicalize()?, &path));
         match (result, self.index_of(path)) {
-            (Ok(raw), Some(i)) if self.notes[i].revision.as_ref() == raw => return Ok(i),
-            (Ok(raw), Some(i)) => self.update_content(i, raw),
-            (Ok(raw), None) => {
-                self.notes.extend(Note::from_raw(&self.root, path.to_path_buf(), raw));
+            (Ok((raw, modified)), Some(i)) if self.notes[i].revision.as_ref() == raw => {
+                self.notes[i].modified = modified;
+                return Ok(i);
+            }
+            (Ok((raw, _)), Some(i)) => self.update_content(i, raw),
+            (Ok((raw, modified)), None) => {
+                self.notes.extend(Note::from_raw(&self.root, path.to_path_buf(), raw, modified));
                 self.sort();
             }
-            (Err(err), index) if err.kind() == io::ErrorKind::NotFound => {
+            (Err(err), index) => {
                 if let Some(i) = index {
                     self.notes.remove(i);
                 }
-                return Err(stale_task());
+                return Err(if err.kind() == io::ErrorKind::NotFound { stale_task() } else { err });
             }
-            (Err(err), _) => return Err(err),
         }
         self.index_of(path).ok_or_else(stale_task)
     }
@@ -737,24 +744,7 @@ impl Store {
         marker: Range<usize>,
         status: TaskStatus,
     ) -> io::Result<()> {
-        let (i, task) = self.resolve_task(path, revision, marker.clone())?;
-        if self.notes[i].tasks[task].status == status {
-            return Ok(());
-        }
-        let open = original_offset(revision, marker.start).ok_or_else(stale_task)?;
-        let close = original_offset(revision, marker.end - 1).ok_or_else(stale_task)?;
-        if revision[open] != b'[' || revision[close] != b']' {
-            return Err(stale_task());
-        }
-        let mut raw = revision.to_vec();
-        // A line break inside an open marker is also valid Markdown.
-        let mark = match status {
-            TaskStatus::Open => b' ',
-            TaskStatus::Done => b'x',
-            TaskStatus::Dropped => b'-',
-        };
-        raw.splice(open + 1..close, [mark]);
-        self.write_checked(i, path, revision, raw)
+        self.update_task(path, revision, marker, Some(status), None)
     }
 
     pub fn set_task_defer(
@@ -764,44 +754,38 @@ impl Store {
         marker: Range<usize>,
         defer: Option<SimpleDate>,
     ) -> io::Result<()> {
+        self.update_task(path, revision, marker, None, Some(defer))
+    }
+
+    pub fn update_task(
+        &mut self,
+        path: &Path,
+        expected_revision: &[u8],
+        marker: Range<usize>,
+        status: Option<TaskStatus>,
+        defer: Option<Option<SimpleDate>>,
+    ) -> io::Result<()> {
+        let revision = expected_revision;
         let (i, task_idx) = self.resolve_task(path, revision, marker.clone())?;
-        let start = original_end_offset(revision, marker.end).ok_or_else(stale_task)?;
-        let end = revision[start..]
-            .iter()
-            .position(|&b| matches!(b, b'\r' | b'\n'))
-            .map_or(revision.len(), |offset| start + offset);
-        let had_defer = self.notes[i].tasks[task_idx].defer.is_some();
-        let defer_tokens = self.notes[i].tasks[task_idx].defer_tokens.clone();
-        let mut tokens = Vec::with_capacity(defer_tokens.len());
-        for tok in defer_tokens {
-            let from = original_end_offset(revision, tok.start).ok_or_else(stale_task)?;
-            let to = original_end_offset(revision, tok.end).ok_or_else(stale_task)?;
-            let before = &self.notes[i].content[marker.end..tok.start];
-            let separator = original_end_offset(revision, marker.end + before.trim_end().len())
-                .ok_or_else(stale_task)?;
-            tokens.push((from..to, separator));
-        }
+        let note = &self.notes[i];
+        let task = &note.tasks[task_idx];
         let mut raw = revision.to_vec();
-        if let Some(date) = defer {
-            let token = format!("defer:{}", date.format());
-            if let Some((first, _)) = tokens.first().cloned() {
-                for (dup, separator) in tokens.into_iter().skip(1).rev() {
-                    raw.drain(separator..dup.end);
-                }
-                raw.splice(first, token.bytes());
-            } else {
-                let at = start + revision[start..end].trim_ascii_end().len();
-                raw.splice(at..at, format!(" {token}").bytes());
+        // Apply the later edit first so both ranges still refer to the original bytes.
+        if let Some(defer) = defer {
+            edit_task_defer(&mut raw, note, task, defer)?;
+        }
+        if let Some(status) = status.filter(|status| *status != task.status) {
+            let open = original_offset(revision, marker.start).ok_or_else(stale_task)?;
+            let close = original_offset(revision, marker.end - 1).ok_or_else(stale_task)?;
+            if revision[open] != b'[' || revision[close] != b']' {
+                return Err(stale_task());
             }
-        } else {
-            if had_defer && tokens.is_empty() {
-                return Err(io::Error::other(
-                    "Could not clear the defer date on this task.",
-                ));
-            }
-            for (token, separator) in tokens.into_iter().rev() {
-                raw.drain(separator..token.end);
-            }
+            let mark = match status {
+                TaskStatus::Open => b' ',
+                TaskStatus::Done => b'x',
+                TaskStatus::Dropped => b'-',
+            };
+            raw.splice(open + 1..close, [mark]);
         }
         if raw == revision {
             return Ok(());
@@ -923,6 +907,26 @@ impl Store {
         Ok(new_marker_start)
     }
 
+    fn lock_writes(&self) -> io::Result<fs::File> {
+        let path = self.root.join(".notes-write.lock");
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Open the reparse point itself, and prevent renaming the lock while held.
+            options.custom_flags(0x0020_0000).share_mode(0x3);
+        }
+        if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file() || is_link(&meta)) {
+            return Err(invalid_input("Invalid vault write lock."));
+        }
+        let file = options.open(&path)?;
+        let root = self.root.canonicalize()?;
+        verify_open_file(&file, &path, &root.join(".notes-write.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
     fn write_checked(
         &mut self,
         i: usize,
@@ -930,6 +934,7 @@ impl Store {
         revision: &[u8],
         raw: Vec<u8>,
     ) -> io::Result<()> {
+        let _lock = self.lock_writes()?;
         let destination = self.check_containment(path, false).map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 self.notes.remove(i);
@@ -940,11 +945,10 @@ impl Store {
         })?;
         let pending = stage_write(&destination, &raw)?;
         replace_staged_file(pending, &destination, || {
-            self.check_revision(i, revision)?;
             if self.check_containment(path, false)? != destination {
                 return Err(stale_task());
             }
-            Ok(())
+            self.check_revision(i, revision)
         })?;
         self.update_content(i, raw);
         Ok(())
@@ -952,19 +956,18 @@ impl Store {
 
     fn check_revision(&mut self, index: usize, revision: &[u8]) -> io::Result<()> {
         let path = &self.notes[index].path;
-        match fs::read(path) {
-            Ok(raw) => {
+        match self.root.canonicalize().and_then(|root| read_confined(&self.root, &root, path)) {
+            Ok((raw, _)) => {
                 let matches = raw == revision && self.notes[index].revision.as_ref() == revision;
                 if raw != self.notes[index].revision.as_ref() {
                     self.update_content(index, raw);
                 }
                 if matches { Ok(()) } else { Err(stale_task()) }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err) => {
                 self.notes.remove(index);
-                Err(stale_task())
+                Err(if err.kind() == io::ErrorKind::NotFound { stale_task() } else { err })
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -1005,8 +1008,24 @@ impl Store {
     /// Move a note into the hidden `.trash` folder under the root, so a
     /// delete can be undone by moving the file back.
     pub fn delete(&mut self, path: &Path) -> io::Result<()> {
+        let _lock = self.lock_writes()?;
+        self.trash_note(path)
+    }
+
+    pub fn delete_checked(&mut self, path: &Path, expected_hash: &str) -> io::Result<()> {
+        let _lock = self.lock_writes()?;
+        let i = self.refresh_checked_hash(path, Some(expected_hash))?;
+        let revision = Arc::clone(&self.notes[i].revision);
+        self.check_revision(i, &revision)?;
+        self.trash_note(path)
+    }
+
+    fn trash_note(&mut self, path: &Path) -> io::Result<()> {
         let trash = self.root.join(".trash");
         fs::create_dir_all(&trash)?;
+        if is_link(&fs::symlink_metadata(&trash)?) {
+            return Err(invalid_input("Trash folder not allowed"));
+        }
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let mut target = trash.join(&name);
         let mut n = 2;
@@ -1031,7 +1050,7 @@ impl Store {
         let target = unique_file(&dir, &stem, &ext);
         fs::rename(path, &target)?;
         // Reloading the one note refreshes its path, folder and title.
-        if let (Some(i), Some(note)) = (self.index_of(path), Note::load(&self.root, target.clone())) {
+        if let (Some(i), Some(note)) = (self.index_of(path), self.load_note(target.clone())) {
             self.notes[i] = note;
         }
         Ok(target)
@@ -1139,13 +1158,64 @@ impl Store {
         Ok(())
     }
 
+    fn load_note(&self, path: PathBuf) -> Option<Note> {
+        let canonical_root = self.root.canonicalize().ok()?;
+        Note::load(&self.root, &canonical_root, path)
+    }
+
     /// Load a freshly written file into the index.
     fn add_loaded(&mut self, path: PathBuf) {
-        if let Some(note) = Note::load(&self.root, path) {
+        if let Some(note) = self.load_note(path) {
             self.notes.push(note);
             self.sort();
         }
     }
+}
+
+fn edit_task_defer(
+    raw: &mut Vec<u8>,
+    note: &Note,
+    task: &NoteTask,
+    defer: Option<SimpleDate>,
+) -> io::Result<()> {
+    let revision = &note.revision;
+    let marker = &task.marker;
+    let start = original_end_offset(revision, marker.end).ok_or_else(stale_task)?;
+    let end = revision[start..]
+        .iter()
+        .position(|&b| matches!(b, b'\r' | b'\n'))
+        .map_or(revision.len(), |offset| start + offset);
+    let mut tokens = Vec::with_capacity(task.defer_tokens.len());
+    for tok in &task.defer_tokens {
+        let from = original_end_offset(revision, tok.start).ok_or_else(stale_task)?;
+        let to = original_end_offset(revision, tok.end).ok_or_else(stale_task)?;
+        let before = &note.content[marker.end..tok.start];
+        let separator = original_end_offset(revision, marker.end + before.trim_end().len())
+            .ok_or_else(stale_task)?;
+        tokens.push((from..to, separator));
+    }
+    if let Some(date) = defer {
+        let token = format!("defer:{}", date.format());
+        if let Some((first, _)) = tokens.first().cloned() {
+            for (dup, separator) in tokens.into_iter().skip(1).rev() {
+                raw.drain(separator..dup.end);
+            }
+            raw.splice(first, token.bytes());
+        } else {
+            let at = start + revision[start..end].trim_ascii_end().len();
+            raw.splice(at..at, format!(" {token}").bytes());
+        }
+    } else {
+        if task.defer.is_some() && tokens.is_empty() {
+            return Err(io::Error::other(
+                "Could not clear the defer date on this task.",
+            ));
+        }
+        for (token, separator) in tokens.into_iter().rev() {
+            raw.drain(separator..token.end);
+        }
+    }
+    Ok(())
 }
 
 pub const REVISION_CONFLICT_MSG: &str = "The note changed. Review the refreshed note and try again.";
@@ -1540,6 +1610,91 @@ fn is_link(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+fn confined_note_path(root: &Path, canonical_root: &Path, path: &Path) -> io::Result<PathBuf> {
+    let relative = path.strip_prefix(root)
+        .map_err(|_| invalid_input("Path escapes the notes vault."))?;
+    let mut component_path = root.to_path_buf();
+    if is_link(&fs::symlink_metadata(&component_path)?) {
+        return Err(invalid_input("Linked paths are excluded from the notes vault."));
+    }
+    for component in relative.components() {
+        component_path.push(component);
+        if is_link(&fs::symlink_metadata(&component_path)?) {
+            return Err(invalid_input("Linked paths are excluded from the notes vault."));
+        }
+    }
+    let canonical = path.canonicalize()?;
+    if !canonical.starts_with(canonical_root) {
+        return Err(invalid_input("Path escapes the notes vault."));
+    }
+    Ok(canonical)
+}
+
+fn read_confined(root: &Path, canonical_root: &Path, path: &Path) -> io::Result<(Vec<u8>, SystemTime)> {
+    let destination = confined_note_path(root, canonical_root, path)?;
+    if !fs::metadata(&destination)?.is_file() {
+        return Err(invalid_input("Expected a note file."));
+    }
+    let mut file = fs::File::open(&destination)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || confined_note_path(root, canonical_root, path)? != destination
+    {
+        return Err(invalid_input("Note path changed while opening."));
+    }
+    verify_open_file(&file, path, &destination)?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
+    Ok((raw, metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
+}
+
+#[cfg(windows)]
+fn verify_open_file(file: &fs::File, _path: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(
+            file: std::os::windows::io::RawHandle,
+            path: *mut u16,
+            len: u32,
+            flags: u32,
+        ) -> u32;
+    }
+
+    // SAFETY: The handle is open. A null buffer with length zero queries the size.
+    let size = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), std::ptr::null_mut(), 0, 0) };
+    if size == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut name = vec![0; size as usize];
+    // SAFETY: The buffer has space for size UTF-16 code units.
+    let len = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), name.as_mut_ptr(), size, 0) };
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= size || is_link(&file.metadata()?)
+        || PathBuf::from(std::ffi::OsString::from_wide(&name[..len as usize])) != destination
+    {
+        return Err(invalid_input("Note path changed while opening."));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_open_file(file: &fs::File, path: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let opened = file.metadata()?;
+    let current = fs::symlink_metadata(path)?;
+    if is_link(&current) || (opened.dev(), opened.ino()) != (current.dev(), current.ino())
+        || path.canonicalize()? != destination
+    {
+        return Err(invalid_input("Note path changed while opening."));
+    }
+    Ok(())
+}
+
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
@@ -1581,6 +1736,17 @@ fn sanitize(name: &str) -> String {
 
 /// `#tag` words: `#` at the start of a word, followed by letters, digits,
 /// `_`, `-` or `/`, containing at least one letter. Returned lowercase.
+pub(crate) fn has_private_tag(content: &str) -> bool {
+    extract_tags(content).iter().any(|tag| tag == "private")
+}
+
+pub(crate) fn reject_private_content(content: &str) -> io::Result<()> {
+    if has_private_tag(content) {
+        return Err(invalid_input("Notes cannot be marked #private via MCP"));
+    }
+    Ok(())
+}
+
 fn extract_tags(content: &str) -> Vec<String> {
     let mut tags = Vec::new();
     let mut prev_is_space = true;
@@ -1640,6 +1806,108 @@ fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_snapshot_tracks_changes_and_ignores_write_lock() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Note.md");
+        fs::write(&path, "public")?;
+        let mut store = Store::open(dir.path().to_path_buf())?;
+        let _lock = store.lock_writes()?;
+        assert!(!store.apply_disk_snapshot(Store::scan_disk_snapshot(dir.path())));
+
+        fs::OpenOptions::new().write(true).open(&path)?.set_modified(SystemTime::UNIX_EPOCH)?;
+        assert!(store.sync_from_disk());
+        fs::write(&path, "#private")?;
+        assert!(store.apply_disk_snapshot(Store::scan_disk_snapshot(dir.path())));
+        assert!(store.notes[0].is_private());
+        fs::remove_file(&path)?;
+        assert!(store.sync_from_disk());
+        assert!(store.notes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn opened_file_must_match_the_confined_path() -> io::Result<()> {
+        let vault = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let path = vault.path().join("Note.md");
+        let outside_path = outside.path().join("Note.md");
+        fs::write(&path, "public")?;
+        fs::write(&outside_path, "outside the vault")?;
+        let destination = confined_note_path(vault.path(), &vault.path().canonicalize()?, &path)?;
+        let opened = fs::File::open(outside_path)?;
+        assert!(verify_open_file(&opened, &path, &destination).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disk_snapshot_drops_unreadable_notes() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Note.md");
+        fs::write(&path, "public")?;
+        let mut store = Store::open(dir.path().to_path_buf())?;
+        let mut writer = fs::OpenOptions::new().write(true).truncate(true).share_mode(0).open(&path)?;
+        writer.write_all(b"#private")?;
+        assert!(store.sync_from_disk());
+        assert!(store.notes.is_empty());
+        drop(writer);
+        assert!(store.sync_from_disk());
+        assert!(store.notes[0].is_private());
+        Ok(())
+    }
+
+    #[test]
+    fn task_defer_failure_leaves_status_unchanged() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Tasks.md");
+        let original = b"- [ ] Task defer:2099-02-03\r\n";
+        fs::write(&path, original)?;
+        let mut store = Store::open(dir.path().to_path_buf())?;
+        let task = &mut store.notes[0].tasks[0];
+        let marker = task.marker.clone();
+        // Exercise the defer error branch with a cached date lacking an editable range.
+        assert!(task.defer.is_some());
+        task.defer_tokens.clear();
+        assert!(store.update_task(&path, original, marker, Some(TaskStatus::Done), Some(None)).is_err());
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(store.notes[0].tasks[0].status, TaskStatus::Open);
+        Ok(())
+    }
+
+    #[test]
+    fn checked_writes_and_deletes_share_the_vault_lock() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Note.md");
+        let original = b"starting revision";
+        fs::write(&path, original)?;
+        let mut writer = Store::open(dir.path().to_path_buf())?;
+        let mut deleter = Store::open(dir.path().to_path_buf())?;
+        let gate = std::sync::Barrier::new(2);
+        let (write, delete) = std::thread::scope(|scope| {
+            let thread = scope.spawn(|| {
+                gate.wait();
+                deleter.delete_checked(&path, &hash_revision(original))
+            });
+            gate.wait();
+            let write = writer.save_checked(&path, original, "new revision");
+            (write, thread.join().unwrap())
+        });
+        match (write, delete) {
+            (Ok(()), Err(err)) if is_revision_conflict(&err) => {
+                assert_eq!(fs::read(&path)?, b"new revision");
+            }
+            (Err(err), Ok(())) if is_revision_conflict(&err) => {
+                assert!(!path.exists());
+                assert_eq!(fs::read(dir.path().join(".trash/Note.md"))?, original);
+            }
+            result => panic!("Expected one successful mutation and one revision conflict: {result:?}"),
+        }
+        Ok(())
+    }
 
     #[test]
     fn confines_relative_paths_and_detects_private_notes() -> io::Result<()> {
