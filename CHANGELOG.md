@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.0](https://github.com/WinThiha/gpui-notes/compare/v0.5.0...v0.6.0) (2026-12-04)
+
+
+### Features
+
+* add notes-mcp server, live reload, and conflict-safe saves ([#12](https://github.com/WinThiha/gpui-notes/issues/12)) ([8acc8cd](https://github.com/WinThiha/gpui-notes/commit/8acc8cdb0242a4e42df177afaab16c3f3f49aacc))
+* add tray mode and overhaul tasks workspace ([#10](https://github.com/WinThiha/gpui-notes/issues/10)) ([f01cf20](https://github.com/WinThiha/gpui-notes/commit/f01cf20909f3ba7c63bde6f3aa8849dacb6c6b34))
+
 ## [0.5.0](https://github.com/WinThiha/gpui-notes/compare/v0.4.0...v0.5.0) (2026-12-03)
 
 
