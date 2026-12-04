@@ -1,5 +1,5 @@
 # Automates versioning/changelogs via Release Please, then builds and uploads
-# Notes-Setup.exe, standalone notes.exe, and SHA256SUMS.txt on Windows.
+# Notes-Setup.exe, notes.exe, notes-mcp.exe, and SHA256SUMS.txt on Windows.
 name: Release
 
 on:
@@ -46,7 +46,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
+      - name: Build release binaries
         run: cargo build --release --locked
         env:
           # Link the C runtime in, so the exe runs on a PC without the
@@ -73,6 +73,7 @@ jobs:
         shell: pwsh
         run: |
           $files = @('Notes-Setup.exe', 'notes.exe')
+          if (Test-Path 'target\release\notes-mcp.exe') { $files += 'notes-mcp.exe' }
           $lines = foreach ($name in $files) {
             $hash = (Get-FileHash (Join-Path 'target\release' $name) -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $name"
@@ -93,6 +94,9 @@ jobs:
             'target/release/notes.exe',
             'target/release/SHA256SUMS.txt'
           )
+          if (Test-Path 'target/release/notes-mcp.exe') {
+            $assets += 'target/release/notes-mcp.exe'
+          }
           gh release view $env:RELEASE_TAG *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $env:RELEASE_TAG @assets --clobber

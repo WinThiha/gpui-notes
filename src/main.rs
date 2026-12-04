@@ -6,10 +6,9 @@ mod settings_ui;
 mod shortcuts;
 #[expect(dead_code, reason = "the legacy title-only activation helper is kept for compatibility")]
 mod single;
-mod store;
-mod tasks;
 mod tray;
 mod updater;
+mod watcher;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -30,16 +29,18 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use notes::{store, tasks};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use edit::Edit;
 use settings::{CloseAction, RelaunchAction, Settings, ThemePreference, TraySettings};
 use settings_ui::{SettingsTab, ShortcutRecorder};
 use shortcuts::*;
-use store::{Note, SearchHit, Store};
+use store::{Note, SearchHit, Store, is_revision_conflict};
 use tasks::{NoteTask, SimpleDate, TaskStatus};
 use tray::{TrayCommand, TrayCommands, TrayHandle, WindowController};
 use updater::{CheckOutcome, UpdateInfo};
+use watcher::VaultWatcher;
 
 // Folder icons and the like that the default icon set does not embed.
 gpui_kit::assets::icon_assets!(
@@ -288,8 +289,11 @@ pub(crate) struct NotesApp {
     tags: Vec<(String, usize)>,
     hits: Vec<SearchHit>,
     current: Option<PathBuf>,
+    loaded_revision: Option<Arc<[u8]>>,
+    external_conflict: Option<PathBuf>,
     dirty: bool,
     save_task: Option<Task<()>>,
+    vault_watcher: Option<(Task<()>, VaultWatcher)>,
     status: SharedString,
     pub(crate) desktop: Desktop,
     _tray_commands: Task<()>,
@@ -452,8 +456,11 @@ impl NotesApp {
             tags: Vec::new(),
             hits: Vec::new(),
             current: None,
+            loaded_revision: None,
+            external_conflict: None,
             dirty: false,
             save_task: None,
+            vault_watcher: None,
             status: settings_warning.map(Into::into).unwrap_or_default(),
             desktop,
             _tray_commands: tray_commands,
@@ -482,6 +489,7 @@ impl NotesApp {
             overlay_folder: String::new(),
             _subs: subs,
         };
+        this.start_vault_watcher(window, cx);
         this.refresh(cx);
         this.search.update(cx, |s, cx| s.focus(window, cx));
         if check_updates {
@@ -646,8 +654,12 @@ impl NotesApp {
         }
         self.settings.general.notes_dir = new_dir;
         self.save_settings(cx);
+        self.vault_watcher = None;
         self.store = new_store;
         self.current = None;
+        self.loaded_revision = None;
+        self.external_conflict = None;
+        self.save_task = None;
         self.preview = None;
         self.dirty = false;
         self.filter = Filter::All;
@@ -655,7 +667,8 @@ impl NotesApp {
         self.task_selection = None;
         self.editor.update(cx, |s, cx| s.set_value("", window, cx));
         window.set_window_title(&format!("Notes — {}", self.store.root.display()));
-        self.refresh(cx);
+        self.start_vault_watcher(window, cx);
+        self.refresh_after_sync(cx);
     }
 
     fn check_for_updates(&mut self, user_initiated: bool, cx: &mut Context<Self>) {
@@ -880,14 +893,25 @@ impl NotesApp {
             return;
         }
         let Some(i) = self.store.index_of(&path) else { return };
-        let note = &self.store.notes[i];
-        let (title, content) = (note.title.clone(), note.content.clone());
         self.current = Some(path);
         self.preview = None;
-        self.title.update(cx, |s, cx| s.set_value(title, window, cx));
-        self.editor.update(cx, |s, cx| s.set_value(content, window, cx));
-        self.dirty = false;
+        self.load_current_note(i, window, cx);
         cx.notify();
+    }
+
+    fn load_current_note(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let note = &self.store.notes[i];
+        let (title, content) = (note.title.clone(), note.content.clone());
+        self.loaded_revision = Some(note.revision.clone());
+        self.external_conflict = None;
+        self.save_task = None;
+        self.dirty = false;
+        self.title.update(cx, |s, cx| s.set_value(title, window, cx));
+        if self.preview.is_some() {
+            let state = cx.new(|cx| TextViewState::markdown(&content, cx));
+            self.preview = Some(Preview { state, source: content.clone() });
+        }
+        self.editor.update(cx, |s, cx| s.set_value(content, window, cx));
     }
 
     /// Open a note found by `query` (empty: just open it) and jump to and
@@ -942,6 +966,9 @@ impl NotesApp {
             return;
         }
         self.current = None;
+        self.loaded_revision = None;
+        self.external_conflict = None;
+        self.save_task = None;
         self.return_to_tasks = None;
         self.preview = None;
         self.dirty = false;
@@ -951,6 +978,9 @@ impl NotesApp {
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
+        if self.external_conflict.is_some() {
+            return;
+        }
         let delay = Duration::from_millis(self.settings.editor.autosave_delay_ms);
         self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
@@ -960,6 +990,9 @@ impl NotesApp {
 
     /// Write the editor's text to disk if the user changed it.
     fn flush_save(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.external_conflict.is_some() {
+            return false;
+        }
         if !self.dirty {
             return true;
         }
@@ -968,21 +1001,35 @@ impl NotesApp {
             return true;
         };
         let text = self.editor.read(cx).value().to_string();
-        if !self
-            .store
-            .index_of(&path)
-            .is_some_and(|i| self.store.notes[i].content == text)
-        {
-            if let Err(e) = self.store.save(&path, &text) {
+        let result = match &self.loaded_revision {
+            Some(revision) => self.store.save_checked(&path, revision, &text),
+            None => self.store.save(&path, &text),
+        };
+        match result {
+            Ok(()) => {
+                self.loaded_revision = self.store.index_of(&path)
+                    .map(|i| self.store.notes[i].revision.clone());
+            }
+            Err(e) if is_revision_conflict(&e) => {
+                self.mark_external_conflict(path);
+                self.refresh_after_sync(cx);
+                return false;
+            }
+            Err(e) => {
                 self.fail("Could not save", e, cx);
                 return false;
             }
-            self.refresh(cx);
         }
+        self.save_task = None;
         self.dirty = false;
         self.status = SharedString::default();
-        cx.notify();
+        self.refresh_after_sync(cx);
         true
+    }
+
+    fn mark_external_conflict(&mut self, path: PathBuf) {
+        self.external_conflict = Some(path);
+        self.save_task = None;
     }
 
     fn commit_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -993,6 +1040,9 @@ impl NotesApp {
         if new.trim() == old {
             return;
         }
+        if !self.flush_save(cx) {
+            return;
+        }
         match self.store.rename(&path, &new) {
             Ok(new_path) => {
                 if self.task_view == TaskView::List(path) {
@@ -1000,6 +1050,7 @@ impl NotesApp {
                     self.update_task_placeholder(window, cx);
                 }
                 self.current = Some(new_path);
+                self.reconcile_current_note(window, cx);
                 self.status = SharedString::default();
             }
             Err(e) => {
@@ -1082,6 +1133,7 @@ impl NotesApp {
                         self.title.update(cx, |s, cx| s.set_value(title, window, cx));
                     }
                     self.current = Some(new_path);
+                    self.reconcile_current_note(window, cx);
                 }
                 self.status = format!("Moved to {}", folder_label(&folder)).into();
             }
@@ -1138,7 +1190,7 @@ impl NotesApp {
     }
 
     /// A folder was renamed or moved: keep the open note and the filter on it.
-    fn folder_moved(&mut self, old: &str, new: &str) {
+    fn folder_moved(&mut self, old: &str, new: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Filter::Folder(f) = &self.filter
             && let Some(moved) = rebase_folder(f, old, new)
         {
@@ -1149,26 +1201,39 @@ impl NotesApp {
         if let Some(relative) = relative {
             self.current = Some(root.join(new).join(relative));
         }
+        self.reconcile_current_note(window, cx);
     }
 
-    fn rename_folder_to(&mut self, folder: String, name: String, cx: &mut Context<Self>) {
+    fn rename_folder_to(
+        &mut self,
+        folder: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.flush_save(cx) {
             return;
         }
         match self.store.rename_folder(&folder, &name) {
-            Ok(new) => self.folder_moved(&folder, &new),
+            Ok(new) => self.folder_moved(&folder, &new, window, cx),
             Err(e) => self.fail("Could not rename folder", e, cx),
         }
         self.refresh(cx);
     }
 
-    fn move_folder_to(&mut self, folder: String, into: String, cx: &mut Context<Self>) {
+    fn move_folder_to(
+        &mut self,
+        folder: String,
+        into: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.flush_save(cx) {
             return;
         }
         match self.store.move_folder(&folder, &into) {
             Ok(new) if new != folder => {
-                self.folder_moved(&folder, &new);
+                self.folder_moved(&folder, &new, window, cx);
                 self.status = format!("Moved folder to {}", folder_label(&into)).into();
             }
             Ok(_) => {}
@@ -1410,7 +1475,7 @@ impl NotesApp {
             }
             Overlay::RenameFolder => {
                 let folder = std::mem::take(&mut self.overlay_folder);
-                self.rename_folder_to(folder, typed, cx);
+                self.rename_folder_to(folder, typed, window, cx);
             }
             Overlay::NewTaskList => {
                 match self.store.create_task_list(&typed) {
@@ -1526,28 +1591,153 @@ impl NotesApp {
         }
     }
 
-    /// Save when the window loses focus; pick up outside edits when it regains it.
-    fn on_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.flush_save(cx) || !window.is_window_active() {
-            return;
-        }
-        self.store.reload();
-        if let Some(path) = self.current.clone() {
-            match self.store.index_of(&path) {
-                Some(i) => {
-                    let content = self.store.notes[i].content.clone();
-                    if content != self.editor.read(cx).value() {
-                        self.editor.update(cx, |s, cx| s.set_value(content, window, cx));
-                        self.dirty = false;
+    fn start_vault_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (watcher, changes) = match VaultWatcher::new(&self.store.root) {
+            Ok(watch) => watch,
+            Err(err) => {
+                self.status = format!("Could not watch the notes folder: {err}").into();
+                return;
+            }
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let background = cx.background_executor().clone();
+            let debounce = Duration::from_millis(200);
+            loop {
+                changes.recv().await;
+                loop {
+                    background.timer(debounce).await;
+                    if !changes.take_pending() {
+                        break;
                     }
                 }
-                None => self.close_note(window, cx),
+                let Ok(Ok(())) = cx.update(|window, cx| {
+                    this.update(cx, |this, cx| this.sync_external_changes(window, cx))
+                }) else {
+                    break;
+                };
             }
+        });
+        self.vault_watcher = Some((task, watcher));
+        // Catch edits between opening the store and registering the watch.
+        self.store.sync_from_disk();
+    }
+
+    /// Save when the window loses focus; pick up outside edits when it regains it.
+    fn on_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() {
+            self.sync_external_changes(window, cx);
+        } else {
+            self.flush_save(cx);
+        }
+    }
+
+    fn sync_external_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = self.store.sync_from_disk();
+        let current_changed = self.reconcile_current_note(window, cx);
+        // Empty folders can change without changing the note index.
+        if changed || current_changed || self.folders != self.store.folders() {
+            self.refresh_after_sync(cx);
+        }
+    }
+
+    fn reconcile_current_note(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.current.clone() else { return false };
+        if self.store.index_of(&path).is_some_and(|i| {
+            self.loaded_revision.as_ref() == Some(&self.store.notes[i].revision)
+        }) {
+            return false;
+        }
+        if self.dirty {
+            self.mark_external_conflict(path);
+        } else {
+            self.load_or_close_current_note(&path, window, cx);
+        }
+        true
+    }
+
+    fn refresh_after_sync(&mut self, cx: &mut Context<Self>) {
+        self.refresh(cx);
+        if matches!(self.overlay, Overlay::MoveTo | Overlay::CopyTo) {
+            self.folder_choices = std::iter::once(String::new())
+                .chain(self.folders.iter().cloned())
+                .collect();
         }
         if self.overlay != Overlay::None {
             self.update_overlay_items(cx);
         }
-        self.refresh(cx);
+    }
+
+    fn load_or_close_current_note(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(i) = self.store.index_of(path) {
+            self.load_current_note(i, window, cx);
+        } else {
+            self.close_note(window, cx);
+            self.status = "Note was removed or moved on disk".into();
+        }
+    }
+
+    fn reload_conflicted_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.external_conflict.clone() else { return };
+        self.store.sync_from_disk();
+        self.dirty = false;
+        self.external_conflict = None;
+        self.status = SharedString::default();
+        self.load_or_close_current_note(&path, window, cx);
+        self.refresh_after_sync(cx);
+    }
+
+    fn conflict_note_parts<'a>(&self, path: &'a Path) -> (&'a str, &'a str, String) {
+        let title = path.file_stem().and_then(|name| name.to_str()).unwrap_or("Note");
+        let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("md");
+        let folder = path.parent()
+            .and_then(|parent| parent.strip_prefix(&self.store.root).ok())
+            .map(|folder| folder.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        (title, ext, folder)
+    }
+
+    fn overwrite_conflicted_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.external_conflict.clone() else { return };
+        self.store.sync_from_disk();
+        let (title, ext, folder) = self.conflict_note_parts(&path);
+        let text = self.editor.read(cx).value().to_string();
+        let result = self.store.resolve_new_note_rel(&folder, title, ext).and_then(|destination| {
+            if destination != path {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid note path"));
+            }
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            self.store.save(&destination, &text)
+        });
+        match result {
+            Ok(()) => self.reload_conflicted_note(window, cx),
+            Err(err) => {
+                self.fail("Could not overwrite note", err, cx);
+                self.refresh_after_sync(cx);
+            }
+        }
+    }
+
+    fn save_conflict_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.external_conflict.clone() else { return };
+        let (title, ext, folder) = self.conflict_note_parts(&path);
+        let title = format!("{title} (conflict)");
+        let text = self.editor.read(cx).value().to_string();
+        match self.store.create_with_content(&folder, &title, ext, &text) {
+            Ok(copy) => {
+                self.reload_conflicted_note(window, cx);
+                let name = copy.file_name().unwrap_or_default().to_string_lossy();
+                self.status = format!("Saved a copy as {name}").into();
+                cx.notify();
+            }
+            Err(err) => self.fail("Could not save copy", err, cx),
+        }
     }
 
     // ---- tasks workspace ----
@@ -1782,7 +1972,7 @@ impl NotesApp {
         self.focus_editor(window, cx);
     }
 
-    fn send_to_tasks(&mut self, cx: &mut Context<Self>) {
+    fn send_to_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.editor.read(cx);
         let lines = edit::extract_task_lines(&state.value(), state.selected_range());
         if lines.is_empty() {
@@ -1793,15 +1983,16 @@ impl NotesApp {
         if !self.flush_save(cx) {
             return;
         }
-        let result = self
-            .store
-            .ensure_inbox()
-            .and_then(|inbox| self.store.append_tasks(&inbox, &lines));
+        let result = self.store.ensure_inbox().and_then(|inbox| {
+            let result = self.store.append_tasks(&inbox, &lines);
+            self.update_task_note(&inbox, window, cx);
+            result
+        });
         match result {
             Ok(count) => self.status = format!("Sent {count} task(s) to Tasks/Inbox").into(),
             Err(err) => self.fail("Could not send to Tasks", err, cx),
         }
-        self.refresh(cx);
+        cx.notify();
     }
 
     fn on_task_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2011,19 +2202,27 @@ impl NotesApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.current.as_deref() == Some(path) && !self.dirty {
+        if self.current.as_deref() == Some(path) {
             if let Some(i) = self.store.index_of(path) {
-                let content = &self.store.notes[i].content;
-                if content.as_str() != self.editor.read(cx).value().as_str() {
-                    self.editor
-                        .update(cx, |s, cx| s.set_value(content.clone(), window, cx));
-                    self.dirty = false;
+                if self.loaded_revision.as_ref() != Some(&self.store.notes[i].revision) {
+                    if self.dirty {
+                        self.mark_external_conflict(path.to_path_buf());
+                    } else {
+                        let note = &self.store.notes[i];
+                        self.loaded_revision = Some(note.revision.clone());
+                        let content = note.content.clone();
+                        if content.as_str() != self.editor.read(cx).value().as_str() {
+                            self.editor.update(cx, |s, cx| s.set_value(content, window, cx));
+                        }
+                    }
                 }
+            } else if self.dirty {
+                self.mark_external_conflict(path.to_path_buf());
             } else {
                 self.close_note(window, cx);
             }
         }
-        self.refresh(cx);
+        self.refresh_after_sync(cx);
     }
 
     // ---- rendering ----
@@ -2108,8 +2307,8 @@ impl NotesApp {
             .on_drop(cx.listener(move |this, d: &DraggedNote, window, cx| {
                 this.move_note_to(d.path.clone(), for_notes.clone(), window, cx)
             }))
-            .on_drop(cx.listener(move |this, d: &DraggedFolder, _, cx| {
-                this.move_folder_to(d.folder.clone(), for_folders.clone(), cx)
+            .on_drop(cx.listener(move |this, d: &DraggedFolder, window, cx| {
+                this.move_folder_to(d.folder.clone(), for_folders.clone(), window, cx)
             }))
             .on_drop(cx.listener(move |this, d: &ExternalPaths, window, cx| {
                 this.import_paths(d.paths().to_vec(), for_files.clone(), window, cx)
@@ -2904,7 +3103,7 @@ impl NotesApp {
                         .label("Send to Tasks")
                         .tooltip("Copy selected lines to the Tasks Inbox")
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.send_to_tasks(cx);
+                            this.send_to_tasks(window, cx);
                             this.focus_editor(window, cx);
                         })),
                 )
@@ -2981,8 +3180,47 @@ impl NotesApp {
         cx.notify();
     }
 
+    fn render_conflict(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        v_flex()
+            .px_3()
+            .py_2()
+            .gap_1()
+            .bg(cx.theme().danger.opacity(0.12))
+            .child(div().text_sm().child("This note changed on disk while you had unsaved edits."))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        Button::new("conflict-reload")
+                            .small()
+                            .label("Reload from disk")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reload_conflicted_note(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("conflict-overwrite")
+                            .small()
+                            .label("Overwrite disk")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.overwrite_conflicted_note(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("conflict-copy")
+                            .small()
+                            .label("Save copy")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_conflict_copy(window, cx);
+                            })),
+                    ),
+            )
+    }
+
     fn render_editor(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
+        let conflicted = self.external_conflict.is_some() && self.external_conflict == self.current;
         let note = self
             .current
             .as_ref()
@@ -2995,6 +3233,7 @@ impl NotesApp {
             .h_full()
             .when(!self.zen, |el| el.child(self.render_toolbar(note.is_some(), cx)))
             .children(self.render_status(cx))
+            .when(conflicted, |el| el.child(self.render_conflict(cx)))
             .when(self.zen, |el| {
                 el.child(
                     div().absolute().top_1().right_4().child(
@@ -3009,7 +3248,7 @@ impl NotesApp {
                     ),
                 )
             });
-        let Some(note) = note else {
+        if self.current.is_none() {
             let empty_hint = match shortcuts::primary_hint(&self.settings, "new_note") {
                 Some(key) => format!("Select a note, or press {key} to create one."),
                 None => "Select a note, or create a new one from the sidebar.".to_string(),
@@ -3024,18 +3263,20 @@ impl NotesApp {
                     .child(Icon::new(IconName::FileText).size(px(56.)).text_color(muted))
                     .child(empty_hint),
             );
-        };
-        let info = h_flex()
-            .gap_3()
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(Icon::new(IconName::Folder).small().text_color(muted))
-                    .child(if note.folder.is_empty() { "Notes" } else { note.folder.as_str() }.to_string()),
-            )
-            .children(note.tags.iter().map(|tag| format!("#{tag}")))
-            .when(is_txt(&note.path), |el| el.child(txt_marker(muted)));
-        let body = if let Some(preview) = &mut self.preview {
+        }
+        let info = note.map(|note| {
+            h_flex()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(Icon::new(IconName::Folder).small().text_color(muted))
+                        .child(if note.folder.is_empty() { "Notes" } else { note.folder.as_str() }.to_string()),
+                )
+                .children(note.tags.iter().map(|tag| format!("#{tag}")))
+                .when(is_txt(&note.path), |el| el.child(txt_marker(muted)))
+        });
+        let body = if !conflicted && let (Some(note), Some(preview)) = (note, &mut self.preview) {
             if preview.source != note.content {
                 preview.source.clone_from(&note.content);
                 preview.state.update(cx, |state, cx| state.set_text(&preview.source, cx));
@@ -3128,7 +3369,9 @@ impl NotesApp {
         };
         column
             .when(!self.zen, |el| {
-                el.child(div().px_3().pb_1().text_xs().text_color(muted).child(info))
+                el.children(info.map(|info| {
+                    div().px_3().pb_1().text_xs().text_color(muted).child(info)
+                }))
             })
             .child(body)
     }

@@ -26,6 +26,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Files]
 Source: "..\target\release\notes.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\notes-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\Notes"; Filename: "{app}\notes.exe"; WorkingDir: "{app}"; HotKey: "ctrl+alt+n"; Tasks: startmenu

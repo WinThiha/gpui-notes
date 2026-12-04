@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use markdown::{ParseOptions, mdast::Node, to_mdast};
+use sha2::{Digest, Sha256};
+
 use crate::tasks::{self, NoteTask, SimpleDate, TaskStatus};
 
 pub fn is_tasks_folder(folder: &str) -> bool {
@@ -16,6 +19,17 @@ pub fn is_tasks_folder(folder: &str) -> bool {
         .split('/')
         .next()
         .is_some_and(|name| name.eq_ignore_ascii_case("Tasks"))
+}
+
+pub fn is_private_folder(folder: &str) -> bool {
+    folder
+        .split('/')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Private"))
+}
+
+pub fn hash_revision(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
 pub struct Note {
@@ -29,6 +43,7 @@ pub struct Note {
     pub modified: SystemTime,
     pub tasks: Vec<NoteTask>,
     pub revision: Arc<[u8]>,
+    pub revision_hash: String,
     /// The file uses Windows line endings; they are kept when saving.
     crlf: bool,
 }
@@ -38,8 +53,20 @@ impl Note {
         is_tasks_folder(&self.folder)
     }
 
+    pub fn is_private(&self) -> bool {
+        is_private_folder(&self.folder) || self.tags.iter().any(|tag| tag == "private")
+    }
+
+    fn newline(&self) -> &'static [u8] {
+        if self.crlf { b"\r\n" } else { b"\n" }
+    }
+
     fn load(root: &Path, path: PathBuf) -> Option<Note> {
         let raw = fs::read(&path).ok()?;
+        Self::from_raw(root, path, raw)
+    }
+
+    fn from_raw(root: &Path, path: PathBuf, raw: Vec<u8>) -> Option<Note> {
         let modified = fs::metadata(&path)
             .and_then(|m| m.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -59,6 +86,7 @@ impl Note {
             modified,
             tasks: Vec::new(),
             revision: Arc::from([]),
+            revision_hash: String::new(),
             crlf: false,
         };
         note.set_content(raw);
@@ -73,6 +101,7 @@ impl Note {
         self.tags = extract_tags(&content);
         self.tasks = tasks::index(&content);
         self.content = content;
+        self.revision_hash = hash_revision(&raw);
         self.revision = raw.into();
     }
 }
@@ -108,6 +137,107 @@ impl Store {
             .filter_map(|p| Note::load(&self.root, p))
             .collect();
         self.sort();
+    }
+
+    /// Rescan the vault, keeping parsed notes whose bytes have not changed.
+    pub fn sync_from_disk(&mut self) -> bool {
+        let mut paths = Vec::new();
+        collect_files(&self.root, &mut paths);
+        let mut previous: BTreeMap<_, _> = self.notes
+            .drain(..)
+            .map(|note| (note.path.clone(), note))
+            .collect();
+        let mut changed = false;
+        for path in paths {
+            let old = previous.remove(&path);
+            match fs::read(&path) {
+                Ok(raw) if old.as_ref().is_some_and(|note| note.revision.as_ref() == raw) => {
+                    self.notes.extend(old);
+                }
+                Ok(raw) => {
+                    changed = true;
+                    self.notes.extend(Note::from_raw(&self.root, path, raw));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => changed |= old.is_some(),
+                Err(_) => self.notes.extend(old),
+            }
+        }
+        self.sort();
+        changed || !previous.is_empty()
+    }
+
+    pub fn relative_path(&self, path: &Path) -> Option<String> {
+        normalize_relative(path.strip_prefix(&self.root).ok()?.to_str()?).ok()
+    }
+
+    pub fn resolve_existing_note_rel(&self, rel: &str) -> io::Result<PathBuf> {
+        let rel = normalize_relative(rel)?;
+        let path = self.root.join(rel);
+        if !is_note_file(&path) {
+            return Err(invalid_input("Expected a .md or .txt note path."));
+        }
+        self.check_containment(&path, false)?;
+        if !fs::metadata(&path)?.is_file() {
+            return Err(invalid_input("Expected a note file."));
+        }
+        Ok(path)
+    }
+
+    pub fn resolve_new_note_rel(&self, folder: &str, title: &str, ext: &str) -> io::Result<PathBuf> {
+        let folder = self.resolve_folder_rel(folder)?;
+        if title.contains(['/', '\\']) {
+            return Err(invalid_input("Expected a single note title."));
+        }
+        normalize_relative(title)?;
+        let ext = ext.strip_prefix('.').unwrap_or(ext);
+        if !ext.eq_ignore_ascii_case("md") && !ext.eq_ignore_ascii_case("txt") {
+            return Err(invalid_input("Expected a .md or .txt note extension."));
+        }
+        let path = self.root.join(folder).join(format!("{title}.{ext}"));
+        self.check_containment(&path, true)?;
+        Ok(path)
+    }
+
+    pub fn resolve_folder_rel(&self, folder: &str) -> io::Result<String> {
+        let folder = if folder.is_empty() { String::new() } else { normalize_relative(folder)? };
+        let path = self.root.join(&folder);
+        self.check_containment(&path, true)?;
+        match fs::metadata(path) {
+            Ok(meta) if !meta.is_dir() => Err(invalid_input("Expected a folder.")),
+            Ok(_) => Ok(folder),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(folder),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn check_containment(&self, path: &Path, allow_missing: bool) -> io::Result<PathBuf> {
+        let root = self.root.canonicalize()?;
+        let mut ancestor = path;
+        loop {
+            match fs::symlink_metadata(ancestor) {
+                Ok(_) => {
+                    let canonical = ancestor.canonicalize()?;
+                    let rel = canonical.strip_prefix(&root)
+                        .map_err(|_| invalid_input("Path escapes the notes vault."))?;
+                    if !rel.as_os_str().is_empty() {
+                        normalize_relative(&rel.to_string_lossy())?;
+                    }
+                    if ancestor != path && !fs::metadata(ancestor)?.is_dir() {
+                        return Err(invalid_input("Expected a folder."));
+                    }
+                    for component in ancestor.ancestors().take_while(|p| *p != self.root) {
+                        if is_link(&fs::symlink_metadata(component)?) {
+                            return Err(invalid_input("Linked paths are excluded from the notes vault."));
+                        }
+                    }
+                    return Ok(canonical);
+                }
+                Err(err) if allow_missing && err.kind() == io::ErrorKind::NotFound => {
+                    ancestor = ancestor.parent().ok_or(err)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     fn sort(&mut self) {
@@ -383,16 +513,185 @@ impl Store {
     /// Write new content for a note to disk and update the index.
     pub fn save(&mut self, path: &Path, content: &str) -> io::Result<()> {
         let i = self.index_of(path);
-        let raw = if i.is_some_and(|i| self.notes[i].crlf) {
-            content.replace('\n', "\r\n").into_bytes()
-        } else {
-            content.as_bytes().to_vec()
-        };
-        fs::write(path, &raw)?;
+        let raw = encode_content(content, i.is_some_and(|i| self.notes[i].crlf));
+        match path.canonicalize() {
+            Ok(destination) => {
+                let pending = stage_write(&destination, &raw)?;
+                replace_staged_file(pending, &destination, || Ok(()))?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => fs::write(path, &raw)?,
+            Err(err) => return Err(err),
+        }
         if let Some(i) = i {
             self.update_content(i, raw);
         }
         Ok(())
+    }
+
+    pub fn save_checked(&mut self, path: &Path, expected_revision: &[u8], content: &str) -> io::Result<()> {
+        let i = self.refresh_note(path)?;
+        if self.notes[i].revision.as_ref() != expected_revision {
+            return Err(stale_task());
+        }
+        let raw = encode_content(content, self.notes[i].crlf);
+        self.write_checked(i, path, expected_revision, raw)
+    }
+
+    pub fn save_checked_hash(&mut self, path: &Path, expected_hash: &str, content: &str) -> io::Result<()> {
+        let i = self.refresh_checked_hash(path, Some(expected_hash))?;
+        let revision = Arc::clone(&self.notes[i].revision);
+        let raw = encode_content(content, self.notes[i].crlf);
+        self.write_checked(i, path, &revision, raw)
+    }
+
+    pub fn patch_note(&mut self, path: &Path, expected_hash: &str, old_text: &str, new_text: &str) -> io::Result<()> {
+        let i = self.refresh_checked_hash(path, Some(expected_hash))?;
+        let note = &self.notes[i];
+        let old = old_text.replace("\r\n", "\n");
+        if old.is_empty() {
+            return Err(invalid_input("The patch search text is empty."));
+        }
+        let start = note.content.find(&old)
+            .ok_or_else(|| invalid_input("The patch search text was not found."))?;
+        let next = start + old.chars().next().unwrap().len_utf8();
+        if note.content[next..].contains(&old) {
+            return Err(invalid_input("The patch search text occurs more than once."));
+        }
+        let revision = Arc::clone(&note.revision);
+        let from = original_end_offset(&revision, start).ok_or_else(stale_task)?;
+        let to = original_end_offset(&revision, start + old.len()).ok_or_else(stale_task)?;
+        let mut raw = revision.to_vec();
+        raw.splice(from..to, encode_content(new_text, note.crlf));
+        self.write_checked(i, path, &revision, raw)
+    }
+
+    pub fn append_note(&mut self, path: &Path, expected_hash: &str, text: &str) -> io::Result<()> {
+        let i = self.refresh_checked_hash(path, Some(expected_hash))?;
+        let note = &self.notes[i];
+        let revision = Arc::clone(&note.revision);
+        if text.is_empty() {
+            return Ok(());
+        }
+        let addition = encode_content(text, note.crlf);
+        let mut raw = revision.to_vec();
+        if !raw.is_empty() && !raw.ends_with(b"\n") && !addition.starts_with(note.newline()) {
+            raw.extend_from_slice(note.newline());
+        }
+        raw.extend(addition);
+        self.write_checked(i, path, &revision, raw)
+    }
+
+    pub fn create_with_content(&mut self, folder: &str, title: &str, ext: &str, content: &str) -> io::Result<PathBuf> {
+        let first = self.resolve_new_note_rel(folder, title, ext)?;
+        let dir = first.parent().expect("a note has a parent folder").to_path_buf();
+        fs::create_dir_all(&dir)?;
+        let canonical_dir = self.check_containment(&dir, false)?;
+        let mut pending = tempfile::Builder::new().prefix(".notes-").tempfile_in(&canonical_dir)?;
+        pending.write_all(content.as_bytes())?;
+        pending.as_file().sync_all()?;
+        let (_, ext) = stem_and_ext(&first);
+        let mut path = first;
+        let mut suffix = 2;
+        loop {
+            let destination = canonical_dir.join(path.file_name().unwrap());
+            match pending.persist_noclobber(&destination) {
+                Ok(_) => break,
+                Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists || destination.is_dir() => {
+                    pending = err.file;
+                    path = dir.join(format!("{title} {suffix}.{ext}"));
+                    suffix += 1;
+                }
+                Err(err) => return Err(err.error),
+            }
+        }
+        self.add_loaded(path.clone());
+        Ok(path)
+    }
+
+    pub fn add_task(
+        &mut self,
+        path: &Path,
+        expected_hash: Option<&str>,
+        label: &str,
+        status: TaskStatus,
+        defer: Option<SimpleDate>,
+        due: Option<SimpleDate>,
+        heading: Option<&str>,
+    ) -> io::Result<usize> {
+        let i = self.refresh_checked_hash(path, expected_hash)?;
+        let note = &self.notes[i];
+        let label = label.trim();
+        if label.is_empty() || label.contains(['\r', '\n']) {
+            return Err(invalid_input("Expected a nonempty single-line task label."));
+        }
+        let marker = match status {
+            TaskStatus::Open => ' ',
+            TaskStatus::Done => 'x',
+            TaskStatus::Dropped => '-',
+        };
+        let mut line = format!("- [{marker}] {label}");
+        for (name, date) in [("defer", defer), ("due", due)] {
+            if let Some(date) = date {
+                line.push_str(&format!(" {name}:{}", date.format()));
+            }
+        }
+        let offset = match heading {
+            Some(heading) => heading_end(&note.content, heading)?,
+            None => note.content.len(),
+        };
+        let newline = note.newline();
+        let revision = Arc::clone(&note.revision);
+        let split = original_end_offset(&revision, offset).ok_or_else(stale_task)?;
+        let (before, after) = revision.split_at(split);
+        let mut raw = before.to_vec();
+        let mut marker_offset = offset + 2;
+        if !before.is_empty() && !before.ends_with(b"\n") {
+            raw.extend_from_slice(newline);
+            marker_offset += 1;
+        }
+        raw.extend_from_slice(line.as_bytes());
+        if !after.is_empty() || before.is_empty() || before.ends_with(b"\n") {
+            raw.extend_from_slice(newline);
+        }
+        if !after.is_empty() {
+            raw.extend_from_slice(newline);
+        }
+        raw.extend_from_slice(after);
+        let candidate = String::from_utf8_lossy(&raw).replace("\r\n", "\n");
+        let index = tasks::index(&candidate).iter()
+            .position(|task| task.marker.start == marker_offset && task.status == status)
+            .ok_or_else(|| invalid_input("The task could not be parsed at the insertion point."))?;
+        self.write_checked(i, path, &revision, raw)?;
+        Ok(index)
+    }
+
+    fn refresh_checked_hash(&mut self, path: &Path, expected: Option<&str>) -> io::Result<usize> {
+        let i = self.refresh_note(path)?;
+        if expected.is_some_and(|hash| hash != self.notes[i].revision_hash) {
+            return Err(stale_task());
+        }
+        Ok(i)
+    }
+
+    fn refresh_note(&mut self, path: &Path) -> io::Result<usize> {
+        let rel = self.relative_path(path).ok_or_else(|| invalid_input("Expected a vault note path."))?;
+        let result = self.resolve_existing_note_rel(&rel).and_then(fs::read);
+        match (result, self.index_of(path)) {
+            (Ok(raw), Some(i)) if self.notes[i].revision.as_ref() == raw => return Ok(i),
+            (Ok(raw), Some(i)) => self.update_content(i, raw),
+            (Ok(raw), None) => {
+                self.notes.extend(Note::from_raw(&self.root, path.to_path_buf(), raw));
+                self.sort();
+            }
+            (Err(err), index) if err.kind() == io::ErrorKind::NotFound => {
+                if let Some(i) = index {
+                    self.notes.remove(i);
+                }
+                return Err(stale_task());
+            }
+            (Err(err), _) => return Err(err),
+        }
+        self.index_of(path).ok_or_else(stale_task)
     }
 
     /// Validate the displayed task against disk before using its source range.
@@ -631,13 +930,22 @@ impl Store {
         revision: &[u8],
         raw: Vec<u8>,
     ) -> io::Result<()> {
-        let destination = fs::canonicalize(path)?;
+        let destination = self.check_containment(path, false).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                self.notes.remove(i);
+                stale_task()
+            } else {
+                err
+            }
+        })?;
         let pending = stage_write(&destination, &raw)?;
-        self.check_revision(i, revision)?;
-        if fs::canonicalize(path)? != destination {
-            return Err(stale_task());
-        }
-        replace_staged_file(pending, &destination)?;
+        replace_staged_file(pending, &destination, || {
+            self.check_revision(i, revision)?;
+            if self.check_containment(path, false)? != destination {
+                return Err(stale_task());
+            }
+            Ok(())
+        })?;
         self.update_content(i, raw);
         Ok(())
     }
@@ -840,8 +1148,61 @@ impl Store {
     }
 }
 
+pub const REVISION_CONFLICT_MSG: &str = "The note changed. Review the refreshed note and try again.";
+
+pub fn is_revision_conflict(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::Other && err.to_string() == REVISION_CONFLICT_MSG
+}
+
 fn stale_task() -> io::Error {
-    io::Error::other("The note changed. Review the refreshed tasks and try again.")
+    io::Error::other(REVISION_CONFLICT_MSG)
+}
+
+fn invalid_input(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn normalize_relative(path: &str) -> io::Result<String> {
+    let invalid_segment = |part: &str| {
+        let stem = part.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || ["COM", "LPT"].iter().any(|prefix| {
+                stem.strip_prefix(prefix)
+                    .is_some_and(|rest| matches!(rest, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+            });
+        part.is_empty()
+            || part.starts_with('.')
+            || part.ends_with([' ', '.'])
+            || part.contains([':', '<', '>', '"', '|', '?', '*'])
+            || part.chars().any(char::is_control)
+            || device
+    };
+    if path.split(['/', '\\']).any(invalid_segment) {
+        return Err(invalid_input("Invalid vault-relative path."));
+    }
+    Ok(path.replace('\\', "/"))
+}
+
+fn encode_content(content: &str, crlf: bool) -> Vec<u8> {
+    if crlf {
+        content.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes()
+    } else {
+        content.as_bytes().to_vec()
+    }
+}
+
+fn heading_end(content: &str, title: &str) -> io::Result<usize> {
+    let root = to_mdast(content, &ParseOptions::gfm()).map_err(|err| io::Error::other(err.to_string()))?;
+    let mut headings = root.children().into_iter().flatten().filter_map(|node| {
+        let Node::Heading(heading) = node else { return None };
+        Some((node.to_string(), heading.depth, heading.position.as_ref()?.start.offset))
+    });
+    let (_, depth, _) = headings.by_ref().find(|(name, _, _)| name == title)
+        .ok_or_else(|| invalid_input("The Markdown heading was not found."))?;
+    Ok(headings.find(|(_, next, _)| *next <= depth)
+        .map_or(content.len(), |(_, _, offset)| {
+            content[..offset].rfind('\n').map_or(0, |newline| newline + 1)
+        }))
 }
 
 // Translate an editor offset through CRLF normalization and lossy UTF-8 decoding.
@@ -1052,6 +1413,10 @@ fn adjust_continuation_indent(content: &[u8], delta: isize, blockquote_depth: us
 }
 
 fn stage_write(path: &Path, bytes: &[u8]) -> io::Result<tempfile::TempPath> {
+    retry_file_operation(|| stage_write_once(path, bytes))
+}
+
+fn stage_write_once(path: &Path, bytes: &[u8]) -> io::Result<tempfile::TempPath> {
     let permissions = fs::metadata(path)?.permissions();
     if permissions.readonly() {
         return Err(io::Error::new(
@@ -1078,12 +1443,21 @@ fn stage_write(path: &Path, bytes: &[u8]) -> io::Result<tempfile::TempPath> {
 }
 
 #[cfg(not(windows))]
-fn replace_staged_file(pending: tempfile::TempPath, destination: &Path) -> io::Result<()> {
+fn replace_staged_file(
+    pending: tempfile::TempPath,
+    destination: &Path,
+    mut check: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    check()?;
     pending.persist(destination).map_err(Into::into)
 }
 
 #[cfg(windows)]
-fn replace_staged_file(mut pending: tempfile::TempPath, destination: &Path) -> io::Result<()> {
+fn replace_staged_file(
+    mut pending: tempfile::TempPath,
+    destination: &Path,
+    mut check: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "kernel32")]
@@ -1098,12 +1472,29 @@ fn replace_staged_file(mut pending: tempfile::TempPath, destination: &Path) -> i
     let source = wide_path(&pending);
     let destination = wide_path(destination);
     // TempPath::persist resets Windows attributes before making the same move.
-    // SAFETY: Both paths are NUL-terminated and live through the call.
-    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    retry_file_operation(|| {
+        check()?;
+        // SAFETY: Both paths are NUL-terminated and live through the call.
+        if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })?;
     pending.disable_cleanup(true);
     Ok(())
+}
+
+fn retry_file_operation<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    #[cfg(windows)]
+    for delay in [15, 30, 50, 80] {
+        match operation() {
+            Err(err) if matches!(err.raw_os_error(), Some(5 | 32)) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    operation()
 }
 
 fn stem_and_ext(path: &Path) -> (String, String) {
@@ -1138,16 +1529,28 @@ fn is_hidden(path: &Path) -> bool {
         .is_some_and(|n| n.to_string_lossy().starts_with('.'))
 }
 
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    meta.file_type().is_symlink()
+}
+
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
-        if is_hidden(&path) {
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if is_hidden(&path) || is_link(&meta) {
             continue;
         }
-        if path.is_dir() {
+        if meta.is_dir() {
             collect_files(&path, out);
-        } else if is_note_file(&path) {
+        } else if meta.is_file() && is_note_file(&path) {
             out.push(path);
         }
     }
@@ -1157,7 +1560,7 @@ fn collect_dirs(root: &Path, dir: &Path, out: &mut std::collections::BTreeSet<St
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() && !is_hidden(&path) {
+        if !is_hidden(&path) && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir() && !is_link(&meta)) {
             if let Ok(rel) = path.strip_prefix(root) {
                 out.insert(rel.to_string_lossy().replace('\\', "/"));
             }
@@ -1237,6 +1640,124 @@ fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confines_relative_paths_and_detects_private_notes() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().to_path_buf())?;
+        for path in ["", "../x.md", r"C:\x.md", r"\\host\x.md", ".trash/x.md", ".hidden/x.md", "bad.exe", "a\0.md"] {
+            assert!(store.resolve_existing_note_rel(path).is_err(), "{path:?}");
+        }
+        assert!(store.resolve_folder_rel("nested/../other").is_err());
+        assert!(store.resolve_new_note_rel("", "x", "exe").is_err());
+        let private = store.create_with_content("pRiVaTe/Nested", "Name", ".txt", "plain")?;
+        let tagged = store.create_with_content("", "Name", "md", "text #Private")?;
+        let public = store.create_with_content("Public/Private", "Name", "txt", "#private-work")?;
+        let duplicate = store.create_with_content("", "Name", "md", "second")?;
+        assert_eq!(store.relative_path(&duplicate).as_deref(), Some("Name 2.md"));
+        assert_eq!(store.resolve_existing_note_rel("pRiVaTe/Nested/Name.txt")?, private);
+        assert!(store.notes[store.index_of(&private).unwrap()].is_private());
+        assert!(store.notes[store.index_of(&tagged).unwrap()].is_private());
+        assert!(!store.notes[store.index_of(&public).unwrap()].is_private());
+        Ok(())
+    }
+
+    #[test]
+    fn checked_saves_refresh_stale_revisions_and_preserve_crlf() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().to_path_buf())?;
+        let path = store.create_with_content("", "Note", "md", "old\r\n")?;
+        let old = b"old\r\n";
+        store.save_checked(&path, old, "one\r\ntwo\n")?;
+        assert_eq!(fs::read(&path)?, b"one\r\ntwo\r\n");
+        let hash = hash_revision(b"one\r\ntwo\r\n");
+        store.save_checked_hash(&path, &hash, "three\n")?;
+        assert_eq!(fs::read(&path)?, b"three\r\n");
+        assert!(is_revision_conflict(&store.save_checked_hash(&path, &hash, "stale").unwrap_err()));
+        fs::write(&path, "external\r\n")?;
+        assert!(is_revision_conflict(&store.save_checked(&path, old, "stale").unwrap_err()));
+        assert_eq!(store.notes[store.index_of(&path).unwrap()].revision_hash, hash_revision(b"external\r\n"));
+        assert_eq!(fs::read(&path)?, b"external\r\n");
+        Ok(())
+    }
+
+    #[test]
+    fn patches_unique_matches_and_appends_with_separation() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().to_path_buf())?;
+        let path = store.create_with_content("", "Note", "md", "first\r\nsecond\r\naaa")?;
+        let hash = hash_revision(&fs::read(&path)?);
+        assert!(store.patch_note(&path, &hash, "missing", "no").is_err());
+        assert!(store.patch_note(&path, &hash, "aa", "no").is_err());
+        store.patch_note(&path, &hash, "first\nsecond", "new\ntext")?;
+        assert_eq!(fs::read(&path)?, b"new\r\ntext\r\naaa");
+        store.append_note(&path, &hash_revision(&fs::read(&path)?), "last\n")?;
+        assert_eq!(fs::read(&path)?, b"new\r\ntext\r\naaa\r\nlast\r\n");
+        Ok(())
+    }
+
+    #[test]
+    fn adds_tasks_to_sections_and_eof_and_rejects_stale_hashes() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().to_path_buf())?;
+        let initial = "Work\r\n====\r\n\r\n- [ ] First\r\n\r\nOverview\r\n\r\n  Next\r\n  ====\r\n\r\n- [ ] Second";
+        let path = store.create_with_content("", "Note", "md", initial)?;
+        let hash = hash_revision(initial.as_bytes());
+        let defer = SimpleDate::parse("2026-12-05");
+        let due = SimpleDate::parse("2026-12-10");
+        let index = store.add_task(&path, Some(&hash), "Added", TaskStatus::Dropped, defer, due, Some("Work"))?;
+        assert_eq!(index, 1);
+        let note = &store.notes[store.index_of(&path).unwrap()];
+        assert_eq!(note.tasks[index].defer, defer);
+        assert_eq!(note.tasks[index].due, due);
+        assert_eq!(note.tasks[index].status, TaskStatus::Dropped);
+        assert!(is_revision_conflict(&store.add_task(&path, Some(&hash), "Stale", TaskStatus::Open, None, None, None).unwrap_err()));
+        assert_eq!(store.add_task(&path, None, "Last", TaskStatus::Done, None, None, None)?, 3);
+        assert_eq!(
+            fs::read(&path)?,
+            b"Work\r\n====\r\n\r\n- [ ] First\r\n\r\nOverview\r\n\r\n- [-] Added defer:2026-12-05 due:2026-12-10\r\n\r\n  Next\r\n  ====\r\n\r\n- [ ] Second\r\n- [x] Last"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sync_detects_disk_additions_byte_changes_and_removals() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().to_path_buf())?;
+        let path = dir.path().join("note.md");
+        assert!(!store.sync_from_disk());
+        fs::write(&path, "same\n")?;
+        assert!(store.sync_from_disk());
+        assert!(!store.sync_from_disk());
+        fs::write(&path, "same\r\n")?;
+        assert!(store.sync_from_disk());
+        assert_eq!(store.notes[0].revision_hash, hash_revision(b"same\r\n"));
+        fs::remove_file(&path)?;
+        assert!(store.sync_from_disk());
+        assert!(store.notes.is_empty());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_junctions_outside_the_vault_for_reading_and_creation() -> io::Result<()> {
+        let vault = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("outside.md"), "outside")?;
+        let junction = vault.path().join("junction");
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(outside.path())
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let store = Store::open(vault.path().to_path_buf())?;
+        assert!(store.notes.is_empty());
+        assert!(store.resolve_existing_note_rel("junction/outside.md").is_err());
+        assert!(store.resolve_folder_rel("junction/missing").is_err());
+        assert!(store.resolve_new_note_rel("junction/missing", "new", "md").is_err());
+        Ok(())
+    }
 
     #[test]
     fn separates_task_notes_from_notes_views_and_includes_them_in_unified_search() -> io::Result<()>
