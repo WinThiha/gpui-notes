@@ -240,15 +240,15 @@ fn task_mutations_and_status_filters() {
     )
     .unwrap();
     let mut client = Client::start(root.path(), false);
-    let inbox = client.tool("add_task", json!({"label":"Inbox task"}));
+    client.tool("create_note", json!({"title":"Inbox","folder":"Tasks"}));
+    let inbox = client.tool(
+        "add_task",
+        json!({"note_path":"Tasks/Inbox.md","label":"Inbox task"}),
+    );
     assert_eq!(inbox["note_path"], "Tasks/Inbox.md");
     assert_eq!(inbox["task"]["label"], "Inbox task");
     let listed = client.tool("list_notes", json!({}));
-    assert_eq!(listed["total"], 1);
-    assert_eq!(
-        client.tool("list_notes", json!({"include_tasks":true}))["total"],
-        2
-    );
+    assert_eq!(listed["total"], 2);
 
     let added = client.tool(
         "add_task",
@@ -406,20 +406,18 @@ fn private_tags_are_rejected_before_writing() {
     let note = root.path().join("Visible.md");
     fs::write(&note, "Keep #privXYZate").unwrap();
     let mut client = Client::start(root.path(), false);
-    let private_label = json!({"label":"Hide the inbox #PRIVATE"});
+    let private_label = json!({"note_path":"Visible.md","label":"Hide the note #PRIVATE"});
     assert_eq!(
         client.call("add_task", private_label.clone(), true)["message"],
         "Task labels cannot include #private via MCP"
     );
-    assert!(!root.path().join("Tasks").exists());
-    client.tool("add_task", json!({"label":"Keep this task"}));
-    let inbox = root.path().join("Tasks/Inbox.md");
-    let inbox_bytes = fs::read(&inbox).unwrap();
+    client.tool("add_task", json!({"note_path":"Visible.md","label":"Keep this task"}));
+    let note_bytes = fs::read(&note).unwrap();
     assert_eq!(
         client.call("add_task", private_label, true)["message"],
         "Task labels cannot include #private via MCP"
     );
-    assert_eq!(fs::read(&inbox).unwrap(), inbox_bytes);
+    assert_eq!(fs::read(&note).unwrap(), note_bytes);
     assert_eq!(client.tool("list_tasks", json!({}))["tasks"][0]["label"], "Keep this task");
 
     let revision = client.tool("read_note", json!({"path":"Visible.md"}))["revision"].clone();
@@ -434,7 +432,7 @@ fn private_tags_are_rejected_before_writing() {
             "Notes cannot be marked #private via MCP"
         );
     }
-    assert_eq!(fs::read_to_string(&note).unwrap(), "Keep #privXYZate");
+    assert_eq!(fs::read(&note).unwrap(), note_bytes);
     assert!(!root.path().join("Hidden.md").exists());
 }
 

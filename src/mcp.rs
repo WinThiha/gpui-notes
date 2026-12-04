@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     io::{self, BufRead, Write},
     ops::Range,
     path::Path,
@@ -52,12 +51,12 @@ fn tools() -> Vec<Tool> {
 
     vec![
         tool!("list_notes", "List notes, newest first.", true, false, true, [],
-            {"folder":string,"tag":string,"include_tasks":boolean,
+            {"folder":string,"tag":string,
              "limit":{"type":"integer","minimum":0,"default":100},
              "offset":{"type":"integer","minimum":0,"default":0}}),
         tool!("search_notes", "Search note titles and content.", true, false, true, ["query"],
             {"query":string,"folder":string,"tag":string,"fuzzy_titles":boolean,
-             "include_tasks":boolean,"limit":{"type":"integer","minimum":0,"default":50}}),
+             "limit":{"type":"integer","minimum":0,"default":50}}),
         tool!("read_note", "Read a note and its revision.", true, false, true, ["path"],
             {"path":string}),
         tool!("create_note", "Create a note with optional initial content.", false, false, false, ["title"],
@@ -74,7 +73,7 @@ fn tools() -> Vec<Tool> {
         tool!("list_tasks", "List tasks by status or note.", true, false, true, [],
             {"status":{"type":"string","enum":["open","deferred","done","dropped","all"],"default":"open"},
              "note_path":string,"folder":string,"tag":string}),
-        tool!("add_task", "Add a task to a note or the Tasks inbox.", false, false, false, ["label"],
+        tool!("add_task", "Add a task to a note.", false, false, false, ["label","note_path"],
             {"label":string,"note_path":string,
              "status":{"type":"string","enum":["open","done","dropped"],"default":"open"},
              "defer":date,"due":date,"heading":string,"expected_revision":string}),
@@ -369,7 +368,7 @@ impl Server {
         let fuzzy = flag(args, "fuzzy_titles")?.unwrap_or(false);
         let mut hits = Vec::new();
         let mut seen = BTreeSet::new();
-        let exact = self.store.search_all(query);
+        let exact = self.store.search(query, None, None);
         let fuzzy_hits = if fuzzy {
             self.store.fuzzy_titles_all(query)
         } else {
@@ -580,7 +579,7 @@ impl Server {
             .count()
             + 1;
         json!({"note_path":self.path(note),"note_title":note.title,"folder":note.folder,
-            "is_task_note":note.is_task_note(),"revision":note.revision_hash,
+            "revision":note.revision_hash,
             "marker_start":task.marker.start,"marker_end":task.marker.end,"line_number":line_number,
             "label":task.label,"status":status,"checked":task.checked,"defer":task.defer.map(|d| d.format()),
             "due":task.due.map(|d| d.format()),"is_deferred":task.is_deferred(today),
@@ -604,12 +603,7 @@ impl Server {
         // The task marker uses six bytes and the insertion can add three line endings.
         let added_bytes = label.len() + date_bytes + 6 + 6;
         check_size(added_bytes)?;
-        let path = if let Some(relative) = string(args, "note_path")? {
-            self.find_note(relative)?.path.clone()
-        } else {
-            self.check_inbox()?;
-            self.store.ensure_inbox().map_err(io_error)?
-        };
+        let path = self.find_note(required(args, "note_path")?)?.path.clone();
         let note = self.stored_note(&path)?;
         if note.is_private() {
             return Err(error("Note not found"));
@@ -626,33 +620,6 @@ impl Server {
         let note = self.find_note(&relative)?;
         Ok(json!({"note_path":relative,"revision":note.revision_hash,
             "task":self.task_json(note, &note.tasks[task_index], SimpleDate::today())}))
-    }
-
-    fn check_inbox(&self) -> Result<(), Value> {
-        // ensure_inbox accepts case variants of both names. Validate them before
-        // it can access a linked directory or file.
-        let entries = fs::read_dir(&self.store.root).map_err(io_error)?;
-        for entry in entries {
-            let entry = entry.map_err(io_error)?;
-            if !entry.file_name().eq_ignore_ascii_case("Tasks") {
-                continue;
-            }
-            let path = entry.path();
-            if is_link(&fs::symlink_metadata(&path).map_err(io_error)?) {
-                return Err(error("Folder not allowed"));
-            }
-            if path.is_dir() {
-                for file in fs::read_dir(path).map_err(io_error)? {
-                    let file = file.map_err(io_error)?;
-                    if file.file_name().eq_ignore_ascii_case("Inbox.md")
-                        && is_link(&fs::symlink_metadata(file.path()).map_err(io_error)?)
-                    {
-                        return Err(error("Note not found"));
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 
     fn edit_task(&mut self, name: &str, args: &Value) -> ToolResult {
@@ -744,7 +711,6 @@ impl Server {
 struct NoteFilter<'a> {
     folder: Option<&'a str>,
     tag: Option<&'a str>,
-    include_tasks: bool,
 }
 
 impl<'a> NoteFilter<'a> {
@@ -752,12 +718,11 @@ impl<'a> NoteFilter<'a> {
         Ok(Self {
             folder: string(args, "folder")?,
             tag: string(args, "tag")?,
-            include_tasks: flag(args, "include_tasks")?.unwrap_or(false),
         })
     }
 
     fn matches(&self, note: &Note) -> bool {
-        (self.include_tasks || !note.is_task_note()) && matches_filter(note, self.folder, self.tag)
+        matches_filter(note, self.folder, self.tag)
     }
 }
 
@@ -938,14 +903,4 @@ fn decode_path(path: &str) -> Option<String> {
         }
     }
     String::from_utf8(bytes).ok()
-}
-
-fn is_link(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    meta.file_type().is_symlink()
 }
