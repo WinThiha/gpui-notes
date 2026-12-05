@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.8.0](https://github.com/WinThiha/gpui-notes/compare/v0.7.0...v0.8.0) (2026-12-05)
+
+
+### Features
+
+* add dedicated synced folder ([#20](https://github.com/WinThiha/gpui-notes/issues/20)) ([6ab1694](https://github.com/WinThiha/gpui-notes/commit/6ab1694d82374d9b8c25ccfd8f2e7c0d2bcabd40))
+* add delete and clear actions for dropped tasks ([#18](https://github.com/WinThiha/gpui-notes/issues/18)) ([ac4d8be](https://github.com/WinThiha/gpui-notes/commit/ac4d8be044cbf3ecd19680fe7b3171179f8ce865))
+* add inline task editing and quick-add in tasks view ([#19](https://github.com/WinThiha/gpui-notes/issues/19)) ([ceedc46](https://github.com/WinThiha/gpui-notes/commit/ceedc46a708c30fcc35102491bed4fb33ab02c40))
+* **mcp:** add client install helper to notes-mcp and installers ([#15](https://github.com/WinThiha/gpui-notes/issues/15)) ([9c48580](https://github.com/WinThiha/gpui-notes/commit/9c4858061d7d172ba97abf50331851b796e84e56))
+
 ## [0.7.0](https://github.com/WinThiha/gpui-notes/compare/v0.6.0...v0.7.0) (2026-12-04)
 
 
