@@ -1,4 +1,4 @@
-//! Note storage: plain `.md` / `.txt` files under one root folder.
+//! Note storage for the local vault and optional synced folder.
 //! Everything is kept in memory so search and tag filtering are instant.
 
 use std::collections::BTreeMap;
@@ -29,6 +29,7 @@ pub struct Note {
     pub path: PathBuf,
     /// Folder relative to the root, with `/` separators. Empty for the root.
     pub folder: String,
+    pub synced: bool,
     pub title: String,
     pub content: String,
     lower: String,
@@ -43,7 +44,9 @@ pub struct Note {
 
 impl Note {
     pub fn is_private(&self) -> bool {
-        is_private_folder(&self.folder) || self.tags.iter().any(|tag| tag == "private")
+        is_private_folder(&self.folder)
+            || (self.synced && self.folder.split_once('/').is_some_and(|(_, folder)| is_private_folder(folder)))
+            || self.tags.iter().any(|tag| tag == "private")
     }
 
     fn newline(&self) -> &'static [u8] {
@@ -65,6 +68,7 @@ impl Note {
         let mut note = Note {
             path,
             folder,
+            synced: false,
             title,
             content: String::new(),
             lower: String::new(),
@@ -101,12 +105,18 @@ pub struct SearchHit {
 pub struct Store {
     pub root: PathBuf,
     pub notes: Vec<Note>,
+    pub synced_folder: Option<PathBuf>,
 }
 
 impl Store {
     pub fn open(root: PathBuf) -> io::Result<Store> {
+        Self::open_with_sync(root, None)
+    }
+
+    pub fn open_with_sync(root: PathBuf, synced_folder: Option<PathBuf>) -> io::Result<Self> {
         fs::create_dir_all(&root)?;
         let mut store = Store {
+            synced_folder,
             root,
             notes: Vec::new(),
         };
@@ -149,16 +159,113 @@ impl Store {
     }
 
     pub fn sync_from_disk(&mut self) -> bool {
-        self.apply_disk_snapshot(Self::scan_disk_snapshot(&self.root))
+        let mut incoming = Self::scan_disk_snapshot(&self.root);
+        if let Some(root) = self.active_synced_root() {
+            incoming.extend(Self::scan_disk_snapshot(root).into_iter().map(|note| {
+                self.mount_note(note, root)
+            }));
+        }
+        self.apply_disk_snapshot(incoming)
+    }
+
+    pub fn validate_synced_folder(local: &Path, synced: &Path) -> io::Result<()> {
+        let absolute_synced = std::path::absolute(synced)?;
+        for ancestor in absolute_synced.ancestors() {
+            if is_link(ancestor, &fs::symlink_metadata(ancestor)?) {
+                return Err(invalid_input("The synced folder and its ancestors cannot be symlinks or junctions."));
+            }
+        }
+        let local_identity = path_identity(local)?;
+        let synced_identity = path_identity(synced)?;
+        if local_identity.starts_with(&synced_identity) || synced_identity.starts_with(&local_identity) {
+            return Err(invalid_input("The synced folder and local notes folder must be separate."));
+        }
+        let name = synced.file_name().and_then(|name| name.to_str())
+            .ok_or_else(|| invalid_input("Choose a named synced folder."))?;
+        normalize_relative(name)?;
+        for entry in fs::read_dir(local)? {
+            let entry = entry?;
+            if folder_names_match(&entry.file_name().to_string_lossy(), name) {
+                return Err(invalid_input("A local item already uses the synced folder's name."));
+            }
+        }
+        fs::read_dir(synced)?;
+        Ok(())
+    }
+
+    pub fn synced_name(&self) -> Option<&str> {
+        self.synced_folder.as_deref()?.file_name()?.to_str()
+    }
+
+    pub fn active_synced_root(&self) -> Option<&Path> {
+        let synced = self.synced_folder.as_deref()?;
+        Self::validate_synced_folder(&self.root, synced).ok()?;
+        Some(synced)
+    }
+
+    fn root_for(&self, path: &Path) -> io::Result<&Path> {
+        if path.starts_with(&self.root) {
+            Ok(&self.root)
+        } else if let Some(synced) = self.synced_folder.as_deref().filter(|root| path.starts_with(root)) {
+            Self::validate_synced_folder(&self.root, synced)?;
+            Ok(synced)
+        } else {
+            Err(invalid_input("Path escapes the notes vault."))
+        }
+    }
+
+    fn mount_note(&self, mut note: Note, root: &Path) -> Note {
+        if root != self.root && self.synced_folder.as_deref() == Some(root) {
+            note.synced = true;
+            let name = self.synced_name().unwrap_or_default();
+            note.folder = if note.folder.is_empty() { name.to_string() } else { join_folder(name, &note.folder) };
+        }
+        note
+    }
+
+    pub(crate) fn is_private_destination(&self, folder: &str) -> bool {
+        is_private_folder(folder) || folder.split_once('/').is_some_and(|(first, rest)| {
+            self.synced_name().is_some_and(|name| folder_names_match(name, first))
+                && self.active_synced_root().is_some()
+                && is_private_folder(rest)
+        })
+    }
+
+    fn virtual_path(&self, relative: &str) -> io::Result<PathBuf> {
+        if relative.is_empty() {
+            return Ok(self.root.clone());
+        }
+        let relative = normalize_relative(relative)?;
+        let (first, rest) = relative.split_once('/').unwrap_or((&relative, ""));
+        if let Some(name) = self.synced_name().filter(|name| folder_names_match(first, name)) {
+            // A local collision keeps the existing local namespace accessible.
+            if !self.root.join(name).exists() {
+                let synced = self.active_synced_root().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "Synced folder is unavailable.")
+                })?;
+                return Ok(if rest.is_empty() { synced.to_path_buf() } else { synced.join(rest) });
+            }
+        }
+        Ok(self.root.join(relative))
     }
 
     pub fn relative_path(&self, path: &Path) -> Option<String> {
-        normalize_relative(path.strip_prefix(&self.root).ok()?.to_str()?).ok()
+        if let Ok(relative) = path.strip_prefix(&self.root) {
+            return normalize_relative(relative.to_str()?).ok();
+        }
+        let relative = path.strip_prefix(self.synced_folder.as_deref()?).ok()?;
+        let relative = normalize_relative(relative.to_str()?).ok()?;
+        Some(join_folder(self.synced_name()?, &relative))
+    }
+
+    fn read_note_bytes(&self, path: &Path) -> io::Result<(Vec<u8>, SystemTime)> {
+        let root = self.root_for(path)?;
+        read_confined(root, &root.canonicalize()?, path)
     }
 
     pub fn resolve_existing_note_rel(&self, rel: &str) -> io::Result<PathBuf> {
         let rel = normalize_relative(rel)?;
-        let path = self.root.join(rel);
+        let path = self.virtual_path(&rel)?;
         if !is_note_file(&path) {
             return Err(invalid_input("Expected a .md or .txt note path."));
         }
@@ -179,14 +286,14 @@ impl Store {
         if !ext.eq_ignore_ascii_case("md") && !ext.eq_ignore_ascii_case("txt") {
             return Err(invalid_input("Expected a .md or .txt note extension."));
         }
-        let path = self.root.join(folder).join(format!("{title}.{ext}"));
+        let path = self.virtual_path(&folder)?.join(format!("{title}.{ext}"));
         self.check_containment(&path, true)?;
         Ok(path)
     }
 
     pub fn resolve_folder_rel(&self, folder: &str) -> io::Result<String> {
         let folder = if folder.is_empty() { String::new() } else { normalize_relative(folder)? };
-        let path = self.root.join(&folder);
+        let path = self.virtual_path(&folder)?;
         self.check_containment(&path, true)?;
         match fs::metadata(path) {
             Ok(meta) if !meta.is_dir() => Err(invalid_input("Expected a folder.")),
@@ -197,7 +304,8 @@ impl Store {
     }
 
     fn check_containment(&self, path: &Path, allow_missing: bool) -> io::Result<PathBuf> {
-        let root = self.root.canonicalize()?;
+        let vault = self.root_for(path)?;
+        let root = vault.canonicalize()?;
         let mut ancestor = path;
         loop {
             match fs::symlink_metadata(ancestor) {
@@ -211,8 +319,8 @@ impl Store {
                     if ancestor != path && !fs::metadata(ancestor)?.is_dir() {
                         return Err(invalid_input("Expected a folder."));
                     }
-                    for component in ancestor.ancestors().take_while(|p| *p != self.root) {
-                        if is_link(&fs::symlink_metadata(component)?) {
+                    for component in ancestor.ancestors().take_while(|p| *p != vault) {
+                        if is_link(component, &fs::symlink_metadata(component)?) {
                             return Err(invalid_input("Linked paths are excluded from the notes vault."));
                         }
                     }
@@ -238,6 +346,14 @@ impl Store {
     pub fn folders(&self) -> Vec<String> {
         let mut set = std::collections::BTreeSet::new();
         collect_dirs(&self.root, &self.root, &mut set);
+        if let Some(root) = self.active_synced_root()
+            && let Some(name) = self.synced_name()
+        {
+            set.insert(name.to_string());
+            let mut synced = std::collections::BTreeSet::new();
+            collect_dirs(root, root, &mut synced);
+            set.extend(synced.into_iter().map(|folder| join_folder(name, &folder)));
+        }
         set.into_iter().collect()
     }
 
@@ -351,7 +467,8 @@ impl Store {
     pub fn create(&mut self, folder: &str, title: &str) -> io::Result<PathBuf> {
         let name = sanitize(title);
         let name = if name.is_empty() { "Untitled".to_string() } else { name };
-        let dir = self.root.join(folder);
+        let dir = self.virtual_path(folder)?;
+        self.check_containment(&dir, true)?;
         fs::create_dir_all(&dir)?;
         let mut path = dir.join(format!("{name}.md"));
         let mut n = 2;
@@ -373,13 +490,22 @@ impl Store {
     pub fn create_folder(&mut self, folder: &str) -> io::Result<()> {
         let clean: Vec<String> = folder
             .split(['/', '\\'])
-            .map(sanitize)
+            .enumerate()
+            .map(|(index, part)| {
+                if index == 0 && self.synced_name().is_some_and(|name| folder_names_match(name, part)) {
+                    part.to_string()
+                } else {
+                    sanitize(part)
+                }
+            })
             .filter(|p| !p.is_empty())
             .collect();
         if clean.is_empty() {
             return Ok(());
         }
-        fs::create_dir_all(self.root.join(clean.join("/")))
+        let dir = self.virtual_path(&clean.join("/"))?;
+        self.check_containment(&dir, true)?;
+        fs::create_dir_all(dir)
     }
 
     pub fn append_tasks(&mut self, path: &Path, lines: &[String]) -> io::Result<usize> {
@@ -429,11 +555,8 @@ impl Store {
 
     /// Write new content for a note to disk and update the index.
     pub fn save(&mut self, path: &Path, content: &str) -> io::Result<()> {
-        let _lock = if path.starts_with(&self.root) {
-            Some(self.lock_writes()?)
-        } else {
-            None
-        };
+        let _lock = self.lock_writes()?;
+        self.check_containment(path, true)?;
         let i = self.index_of(path);
         let raw = encode_content(content, i.is_some_and(|i| self.notes[i].crlf));
         match path.canonicalize() {
@@ -441,7 +564,13 @@ impl Store {
                 let pending = stage_write(&destination, &raw)?;
                 replace_staged_file(pending, &destination, || Ok(()))?;
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => fs::write(path, &raw)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut options = fs::OpenOptions::new();
+                options.write(true).create_new(true).open(path)?.write_all(&raw)?;
+            }
             Err(err) => return Err(err),
         }
         if let Some(i) = i {
@@ -597,7 +726,7 @@ impl Store {
     fn refresh_note(&mut self, path: &Path) -> io::Result<usize> {
         let rel = self.relative_path(path).ok_or_else(|| invalid_input("Expected a vault note path."))?;
         let result = self.resolve_existing_note_rel(&rel)
-            .and_then(|path| read_confined(&self.root, &self.root.canonicalize()?, &path));
+            .and_then(|path| self.read_note_bytes(&path));
         match (result, self.index_of(path)) {
             (Ok((raw, modified)), Some(i)) if self.notes[i].revision.as_ref() == raw => {
                 self.notes[i].modified = modified;
@@ -605,7 +734,10 @@ impl Store {
             }
             (Ok((raw, _)), Some(i)) => self.update_content(i, raw),
             (Ok((raw, modified)), None) => {
-                self.notes.extend(Note::from_raw(&self.root, path.to_path_buf(), raw, modified));
+                let root = self.root_for(path)?;
+                if let Some(note) = Note::from_raw(root, path.to_path_buf(), raw, modified) {
+                    self.notes.push(self.mount_note(note, root));
+                }
                 self.sort();
             }
             (Err(err), index) => {
@@ -899,7 +1031,7 @@ impl Store {
             // Open the reparse point itself, and prevent renaming the lock while held.
             options.custom_flags(0x0020_0000).share_mode(0x3);
         }
-        if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file() || is_link(&meta)) {
+        if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file() || is_link(&path, &meta)) {
             return Err(invalid_input("Invalid vault write lock."));
         }
         let file = options.open(&path)?;
@@ -938,7 +1070,7 @@ impl Store {
 
     fn check_revision(&mut self, index: usize, revision: &[u8]) -> io::Result<()> {
         let path = &self.notes[index].path;
-        match self.root.canonicalize().and_then(|root| read_confined(&self.root, &root, path)) {
+        match self.read_note_bytes(path) {
             Ok((raw, _)) => {
                 let matches = raw == revision && self.notes[index].revision.as_ref() == revision;
                 if raw != self.notes[index].revision.as_ref() {
@@ -979,7 +1111,9 @@ impl Store {
                 "a note with that name already exists",
             ));
         }
-        fs::rename(path, &new_path)?;
+        self.check_containment(path, false)?;
+        self.check_containment(&new_path, true)?;
+        retry_file_operation(|| fs::rename(path, &new_path))?;
         if let Some(i) = self.index_of(path) {
             self.notes[i].path = new_path.clone();
             self.notes[i].title = name;
@@ -1003,9 +1137,10 @@ impl Store {
     }
 
     fn trash_note(&mut self, path: &Path) -> io::Result<()> {
-        let trash = self.root.join(".trash");
+        self.check_containment(path, false)?;
+        let trash = self.root_for(path)?.join(".trash");
         fs::create_dir_all(&trash)?;
-        if is_link(&fs::symlink_metadata(&trash)?) {
+        if is_link(&trash, &fs::symlink_metadata(&trash)?) {
             return Err(invalid_input("Trash folder not allowed"));
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -1015,7 +1150,7 @@ impl Store {
             target = trash.join(format!("{n} {name}"));
             n += 1;
         }
-        fs::rename(path, target)?;
+        retry_file_operation(|| fs::rename(path, &target))?;
         self.notes.retain(|n| n.path != path);
         Ok(())
     }
@@ -1023,32 +1158,38 @@ impl Store {
     /// Move a note into `folder` (relative to the root, empty for the root).
     /// A name clash gets a number appended; nothing is overwritten.
     pub fn move_note(&mut self, path: &Path, folder: &str) -> io::Result<PathBuf> {
-        let dir = self.root.join(folder);
+        let _lock = self.lock_writes()?;
+        let dir = self.virtual_path(folder)?;
+        self.check_containment(&dir, true)?;
         if path.parent() == Some(dir.as_path()) {
             return Ok(path.to_path_buf());
         }
         fs::create_dir_all(&dir)?;
         let (stem, ext) = stem_and_ext(path);
         let target = unique_file(&dir, &stem, &ext);
-        fs::rename(path, &target)?;
+        self.check_containment(path, false)?;
+        self.check_containment(&target, true)?;
+        move_note_file(path, &target)?;
         // Reloading the one note refreshes its path, folder and title.
-        if let (Some(i), Some(note)) = (self.index_of(path), self.load_note(target.clone())) {
-            self.notes[i] = note;
-        }
+        self.notes.retain(|note| note.path != path);
+        self.add_loaded(target.clone());
         Ok(target)
     }
 
     /// Copy a note into `folder`. When the name is taken, which is always the
     /// case inside the same folder, the copy is called "<name> copy".
     pub fn copy_note(&mut self, path: &Path, folder: &str) -> io::Result<PathBuf> {
-        let dir = self.root.join(folder);
+        let dir = self.virtual_path(folder)?;
+        self.check_containment(&dir, true)?;
         fs::create_dir_all(&dir)?;
         let (stem, ext) = stem_and_ext(path);
         let mut target = dir.join(format!("{stem}.{ext}"));
         if target.exists() {
             target = unique_file(&dir, &format!("{stem} copy"), &ext);
         }
-        fs::copy(path, &target)?;
+        self.check_containment(path, false)?;
+        self.check_containment(&target, true)?;
+        copy_new_file(path, &target)?;
         self.add_loaded(target.clone());
         Ok(target)
     }
@@ -1057,7 +1198,8 @@ impl Store {
     /// alone. Files already inside the root are returned as they are. Gives
     /// the note paths and the number of unsupported files that were skipped.
     pub fn import(&mut self, files: &[PathBuf], folder: &str) -> io::Result<(Vec<PathBuf>, usize)> {
-        let dir = self.root.join(folder);
+        let dir = self.virtual_path(folder)?;
+        self.check_containment(&dir, true)?;
         fs::create_dir_all(&dir)?;
         let (mut notes, mut skipped) = (Vec::new(), 0);
         for file in files {
@@ -1068,7 +1210,8 @@ impl Store {
             } else {
                 let (stem, ext) = stem_and_ext(file);
                 let target = unique_file(&dir, &stem, &ext);
-                fs::copy(file, &target)?;
+                self.check_containment(&target, true)?;
+                copy_new_file(file, &target)?;
                 self.add_loaded(target.clone());
                 notes.push(target);
             }
@@ -1088,13 +1231,14 @@ impl Store {
             return Ok(new_folder);
         }
         // A change of letter case only is the same folder on Windows.
-        if !new_folder.eq_ignore_ascii_case(folder) && self.root.join(&new_folder).exists() {
+        let (source, target) = self.folder_move_paths(folder, &new_folder)?;
+        if !new_folder.eq_ignore_ascii_case(folder) && target.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "a folder with that name already exists",
             ));
         }
-        fs::rename(self.root.join(folder), self.root.join(&new_folder))?;
+        retry_file_operation(|| fs::rename(&source, &target))?;
         self.reload();
         Ok(new_folder)
     }
@@ -1113,20 +1257,32 @@ impl Store {
         if new_folder == folder {
             return Ok(new_folder);
         }
-        if self.root.join(&new_folder).exists() {
+        let (source, target) = self.folder_move_paths(folder, &new_folder)?;
+        if target.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "a folder with that name already exists there",
             ));
         }
-        fs::rename(self.root.join(folder), self.root.join(&new_folder))?;
+        retry_file_operation(|| fs::rename(&source, &target))?;
         self.reload();
         Ok(new_folder)
     }
 
     /// Move a whole folder into the root's `.trash`, like `delete` does for notes.
     pub fn delete_folder(&mut self, folder: &str) -> io::Result<()> {
-        let trash = self.root.join(".trash");
+        let source = self.virtual_path(folder)?;
+        let root = self.root_for(&source)?;
+        if source == root {
+            return Err(invalid_input("Disconnect the synced folder in Settings."));
+        }
+        self.check_containment(&source, false)?;
+        let trash = root.join(".trash");
+        if let Ok(meta) = fs::symlink_metadata(&trash)
+            && is_link(&trash, &meta)
+        {
+            return Err(invalid_input("Trash folder not allowed"));
+        }
         fs::create_dir_all(&trash)?;
         let name = folder.rsplit('/').next().unwrap_or(folder);
         let mut target = trash.join(name);
@@ -1135,14 +1291,26 @@ impl Store {
             target = trash.join(format!("{n} {name}"));
             n += 1;
         }
-        fs::rename(self.root.join(folder), target)?;
+        retry_file_operation(|| fs::rename(&source, &target))?;
         self.reload();
         Ok(())
     }
 
+    fn folder_move_paths(&self, folder: &str, destination: &str) -> io::Result<(PathBuf, PathBuf)> {
+        let source = self.virtual_path(folder)?;
+        let target = self.virtual_path(destination)?;
+        if source == self.root_for(&source)? || target == self.root_for(&target)? {
+            return Err(invalid_input("The synced folder is managed in Settings."));
+        }
+        self.check_containment(&source, false)?;
+        self.check_containment(&target, true)?;
+        Ok((source, target))
+    }
+
     fn load_note(&self, path: PathBuf) -> Option<Note> {
-        let canonical_root = self.root.canonicalize().ok()?;
-        Note::load(&self.root, &canonical_root, path)
+        let root = self.root_for(&path).ok()?;
+        let canonical_root = root.canonicalize().ok()?;
+        Note::load(root, &canonical_root, path).map(|note| self.mount_note(note, root))
     }
 
     /// Load a freshly written file into the index.
@@ -1509,9 +1677,9 @@ fn replace_staged_file(
 
 fn retry_file_operation<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     #[cfg(windows)]
-    for delay in [15, 30, 50, 80] {
+    for delay in [50, 100, 150] {
         match operation() {
-            Err(err) if matches!(err.raw_os_error(), Some(5 | 32)) => {
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(32 | 33)) => {
                 std::thread::sleep(std::time::Duration::from_millis(delay));
             }
             result => return result,
@@ -1552,15 +1720,134 @@ fn is_hidden(path: &Path) -> bool {
         .is_some_and(|n| n.to_string_lossy().starts_with('.'))
 }
 
-fn is_link(meta: &fs::Metadata) -> bool {
+#[doc(hidden)]
+pub fn is_link(_path: &Path, meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            return false;
+        }
+        // Query the reparse point without following it or hydrating its contents.
+        fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(7)
+            .custom_flags(0x0220_0000)
+            .open(_path)
+            .map_or(true, |file| !is_cloud_placeholder(&file))
     }
     #[cfg(not(windows))]
     meta.file_type().is_symlink()
+}
+
+#[cfg(windows)]
+fn is_cloud_placeholder(file: &fs::File) -> bool {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: RawHandle, class: i32, buffer: *mut u32, length: u32,
+        ) -> i32;
+    }
+
+    let mut attribute_tag = [0u32; 2];
+    // SAFETY: FileAttributeTagInfo (9) writes two DWORDs into the supplied buffer.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), 9, attribute_tag.as_mut_ptr(), 8)
+    };
+    // IO_REPARSE_TAG_CLOUD and its numbered variants.
+    ok != 0 && attribute_tag[1] & !0x0000_f000 == 0x9000_001a
+}
+
+fn folder_names_match(left: &str, right: &str) -> bool {
+    if cfg!(windows) { left.to_lowercase() == right.to_lowercase() } else { left == right }
+}
+
+fn path_identity(path: &Path) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let canonical = match path.canonicalize() {
+        Ok(path) => path,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => path_identity(parent)?.join(name),
+                _ => path,
+            }
+        }
+        Err(err) => return Err(err),
+    };
+    #[cfg(windows)]
+    let canonical = PathBuf::from(canonical.to_string_lossy().to_lowercase());
+    Ok(canonical)
+}
+
+fn copy_new_file(source: &Path, target: &Path) -> io::Result<()> {
+    let bytes = retry_file_operation(|| fs::read(source))?;
+    let mut pending = tempfile::Builder::new().prefix(".notes-").tempfile_in(
+        target.parent().expect("a note has a parent folder"),
+    )?;
+    pending.write_all(&bytes)?;
+    pending.as_file().set_permissions(fs::metadata(source)?.permissions())?;
+    pending.as_file().sync_all()?;
+    pending.persist_noclobber(target).map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn move_note_file(source: &Path, target: &Path) -> io::Result<()> {
+    match retry_file_operation(|| fs::rename(source, target)) {
+        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+            let mut staged = tempfile::Builder::new()
+                .prefix(".notes-moving-")
+                .suffix(".tmp")
+                .tempfile_in(source.parent().expect("a note has a parent folder"))?
+                .into_temp_path();
+            retry_file_operation(|| fs::rename(source, &staged))?;
+            // The staging path now holds the original note. Keep it if rollback fails.
+            staged.disable_cleanup(true);
+            if let Err(copy_error) = copy_new_file(&staged, target) {
+                if let Err(rollback_error) = restore_staged_note(&staged, source) {
+                    return Err(io::Error::new(copy_error.kind(), format!(
+                        "{copy_error}. Could not restore the original note: {rollback_error}. Original kept at {}.",
+                        staged.display(),
+                    )));
+                }
+                return Err(copy_error);
+            }
+            retry_file_operation(|| fs::remove_file(&staged))
+        }
+        result => result,
+    }
+}
+
+#[cfg(windows)]
+fn restore_staged_note(staged: &Path, source: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+
+    let wide_path = |path: &Path| -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let staged = wide_path(staged);
+    let source = wide_path(source);
+    retry_file_operation(|| {
+        // SAFETY: Both paths are NUL-terminated and live through the call.
+        if unsafe { MoveFileExW(staged.as_ptr(), source.as_ptr(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(not(windows))]
+fn restore_staged_note(staged: &Path, source: &Path) -> io::Result<()> {
+    let mut staged = tempfile::TempPath::try_from_path(staged)?;
+    staged.disable_cleanup(true);
+    staged.persist_noclobber(source).map_err(Into::into)
 }
 
 fn confined_note_path(root: &Path, canonical_root: &Path, path: &Path) -> io::Result<PathBuf> {
@@ -1569,7 +1856,7 @@ fn confined_note_path(root: &Path, canonical_root: &Path, path: &Path) -> io::Re
     let mut component_path = root.to_path_buf();
     for component in relative.components() {
         component_path.push(component);
-        if is_link(&fs::symlink_metadata(&component_path)?) {
+        if is_link(&component_path, &fs::symlink_metadata(&component_path)?) {
             return Err(invalid_input("Linked paths are excluded from the notes vault."));
         }
     }
@@ -1600,7 +1887,7 @@ fn read_confined(root: &Path, canonical_root: &Path, path: &Path) -> io::Result<
 
 #[cfg(windows)]
 fn verify_open_file(file: &fs::File, _path: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use std::os::windows::{ffi::OsStringExt, fs::MetadataExt, io::AsRawHandle};
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -1624,7 +1911,7 @@ fn verify_open_file(file: &fs::File, _path: &Path, destination: &Path) -> io::Re
         return Err(io::Error::last_os_error());
     }
     if len >= size
-        || is_link(&file.metadata()?)
+        || (file.metadata()?.file_attributes() & 0x400 != 0 && !is_cloud_placeholder(file))
         || std::ffi::OsString::from_wide(&name[..len as usize]) != destination.as_os_str()
     {
         return Err(invalid_input("Note path changed while opening."));
@@ -1638,7 +1925,7 @@ fn verify_open_file(file: &fs::File, path: &Path, destination: &Path) -> io::Res
 
     let opened = file.metadata()?;
     let current = fs::symlink_metadata(path)?;
-    if is_link(&current) || (opened.dev(), opened.ino()) != (current.dev(), current.ino())
+    if is_link(path, &current) || (opened.dev(), opened.ino()) != (current.dev(), current.ino())
         || path.canonicalize()? != destination
     {
         return Err(invalid_input("Note path changed while opening."));
@@ -1651,7 +1938,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-        if is_hidden(&path) || is_link(&meta) {
+        if is_hidden(&path) || is_link(&path, &meta) {
             continue;
         }
         if meta.is_dir() {
@@ -1666,7 +1953,7 @@ fn collect_dirs(root: &Path, dir: &Path, out: &mut std::collections::BTreeSet<St
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !is_hidden(&path) && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir() && !is_link(&meta)) {
+        if !is_hidden(&path) && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir() && !is_link(&path, &meta)) {
             if let Ok(rel) = path.strip_prefix(root) {
                 out.insert(rel.to_string_lossy().replace('\\', "/"));
             }

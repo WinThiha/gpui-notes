@@ -244,11 +244,8 @@ impl Server {
 
     fn path(&self, note: &Note) -> String {
         self.store.relative_path(&note.path).unwrap_or_else(|| {
-            note.path
-                .strip_prefix(&self.store.root)
-                .expect("Store note paths are inside the vault")
-                .to_string_lossy()
-                .replace('\\', "/")
+            let name = note.path.file_name().unwrap_or_default().to_string_lossy();
+            if note.folder.is_empty() { name.into_owned() } else { format!("{}/{name}", note.folder) }
         })
     }
 
@@ -268,18 +265,9 @@ impl Server {
         }
         // Windows also accepts different casing and short names for the same file.
         let canonical = disk.canonicalize().map_err(|_| error("Note not found"))?;
-        let root = self
-            .store
-            .root
-            .canonicalize()
-            .map_err(|_| error("Note not found"))?;
-        let relative = canonical
-            .strip_prefix(&root)
-            .map_err(|_| error("Note not found"))?;
-        let i = self
-            .store
-            .index_of(&self.store.root.join(relative))
-            .ok_or_else(|| error("Note not found"))?;
+        let i = self.store.notes.iter().position(|note| {
+            note.path.canonicalize().is_ok_and(|path| path == canonical)
+        }).ok_or_else(|| error("Note not found"))?;
         self.public_note(i)
     }
 
@@ -408,7 +396,7 @@ impl Server {
 
     fn create_note(&mut self, args: &Value) -> ToolResult {
         let folder = string(args, "folder")?.unwrap_or("").replace('\\', "/");
-        if is_private_folder(&folder) {
+        if self.store.is_private_destination(&folder) {
             return Err(error("Folder not allowed"));
         }
         let title = required(args, "title")?;
@@ -521,7 +509,8 @@ impl Server {
 
     fn conflict(&mut self, path: &str) -> Value {
         self.store.sync_from_disk();
-        match self.stored_note(&self.store.root.join(path)) {
+        match self.store.resolve_existing_note_rel(path).map_err(io_error)
+            .and_then(|disk| self.stored_note(&disk)) {
             Ok(note) if note.is_private() => error("Note not found"),
             Ok(note) => revision_error(path, Some(&note.revision_hash)),
             Err(_) => revision_error(path, None),

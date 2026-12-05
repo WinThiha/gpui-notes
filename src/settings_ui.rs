@@ -397,8 +397,24 @@ impl NotesApp {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "Not persisted (APPDATA unavailable)".to_string());
 
+        let synced_desc = self.settings.synced_folder.as_ref().map_or_else(
+            || "Disconnected".to_string(),
+            |path| {
+                let status = if self.synced_available { "" } else { " (unavailable)" };
+                format!("{}{status}", path.display())
+            },
+        );
+        let synced_controls = h_flex().gap_2()
+            .child(Button::new("choose-synced-folder").small().outline().label("Choose folder…")
+                .on_click(cx.listener(|this, _, window, cx| this.choose_synced_folder(window, cx))))
+            .when(self.settings.synced_folder.is_some(), |el| {
+                el.child(Button::new("disconnect-synced-folder").small().ghost().label("Disconnect")
+                    .on_click(cx.listener(|this, _, window, cx| this.set_synced_folder(None, window, cx))))
+            })
+            .into_any_element();
         let storage_rows = vec![
             self.render_setting_row("Notes folder", dir_desc, folder_controls, cx),
+            self.render_setting_row("Synced Folder", synced_desc, synced_controls, cx),
             self.render_setting_row(
                 "Settings file",
                 config_desc,
