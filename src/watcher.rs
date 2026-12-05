@@ -10,6 +10,13 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 pub(crate) struct VaultWatcher {
     _watcher: RecommendedWatcher,
+    watching_synced: bool,
+}
+
+impl VaultWatcher {
+    pub(crate) fn watching_synced(&self) -> bool {
+        self.watching_synced
+    }
 }
 
 /// Coalesce filesystem notifications into a single pending wakeup.
@@ -53,13 +60,16 @@ impl VaultChanges {
 }
 
 impl VaultWatcher {
-    pub(crate) fn new(root: &Path) -> notify::Result<(Self, Arc<VaultChanges>)> {
+    pub(crate) fn new(root: &Path, synced: Option<&Path>) -> notify::Result<(Self, Arc<VaultChanges>)> {
         let root = root.canonicalize()?;
+        let synced = synced.and_then(|path| path.canonicalize().ok());
+        let watch_roots: Vec<_> = std::iter::once(root.clone()).chain(synced.clone()).collect();
         let mut directories = HashSet::new();
-        collect_directories(&root, &mut directories);
+        for path in &watch_roots {
+            collect_directories(path, &mut directories);
+        }
         let changes = Arc::new(VaultChanges::default());
         let signal = changes.clone();
-        let watch_root = root.clone();
         let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
             let Ok(event) = result else {
                 signal.signal();
@@ -67,7 +77,9 @@ impl VaultWatcher {
             };
             if event.need_rescan() {
                 directories.clear();
-                collect_directories(&watch_root, &mut directories);
+                for root in &watch_roots {
+                    collect_directories(root, &mut directories);
+                }
                 signal.signal();
                 return;
             }
@@ -76,7 +88,7 @@ impl VaultWatcher {
             }
             let mut relevant = false;
             for path in event.paths {
-                let Ok(relative) = path.strip_prefix(&watch_root) else { continue };
+                let Some(relative) = watch_roots.iter().find_map(|root| path.strip_prefix(root).ok()) else { continue };
                 if relative.components().any(|part| is_hidden(part.as_os_str())) {
                     continue;
                 }
@@ -103,7 +115,17 @@ impl VaultWatcher {
             }
         })?;
         watcher.watch(&root, RecursiveMode::Recursive)?;
-        Ok((Self { _watcher: watcher }, changes))
+        let watching_synced = match &synced {
+            Some(synced) => match watcher.watch(synced, RecursiveMode::Recursive) {
+                Ok(()) => true,
+                Err(_) => {
+                    changes.signal();
+                    false
+                }
+            },
+            None => false,
+        };
+        Ok((Self { _watcher: watcher, watching_synced }, changes))
     }
 }
 
@@ -113,15 +135,7 @@ fn is_hidden(name: &std::ffi::OsStr) -> bool {
 
 fn is_directory(path: &Path) -> bool {
     let Ok(metadata) = fs::symlink_metadata(path) else { return false };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
-    }
-    metadata.is_dir()
+    metadata.is_dir() && !notes::store::is_link(path, &metadata)
 }
 
 fn collect_directories(root: &Path, directories: &mut HashSet<PathBuf>) {

@@ -288,6 +288,7 @@ pub(crate) struct NotesApp {
     external_conflict: Option<PathBuf>,
     dirty: bool,
     save_task: Option<Task<()>>,
+    synced_available: bool,
     vault_watcher: Option<(Task<()>, VaultWatcher)>,
     reload_task: Option<Task<()>>,
     reload_pending: bool,
@@ -442,6 +443,7 @@ impl NotesApp {
         let check_updates = settings.general.check_updates_on_startup;
 
         let mut this = Self {
+            synced_available: store.active_synced_root().is_some(),
             store,
             notes_arg,
             settings,
@@ -607,6 +609,50 @@ impl NotesApp {
         .detach();
     }
 
+    pub(crate) fn choose_synced_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose synced folder".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(dir) = paths.into_iter().next() else { return };
+            this.update_in(cx, |this, window, cx| {
+                this.set_synced_folder(Some(dir), window, cx);
+            }).ok();
+        }).detach();
+    }
+
+    pub(crate) fn set_synced_folder(
+        &mut self,
+        folder: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = &folder
+            && let Err(err) = Store::validate_synced_folder(&self.store.root, path)
+        {
+            self.fail("Could not connect synced folder", err, cx);
+            return;
+        }
+        if !self.flush_save(cx) {
+            return;
+        }
+        self.settings.synced_folder = folder.clone();
+        self.save_settings(cx);
+        self.store.synced_folder = folder;
+        self.store.sync_from_disk();
+        self.synced_available = self.store.active_synced_root().is_some();
+        self.reconcile_current_note(window, cx, true);
+        self.reload_task = None;
+        self.reload_pending = false;
+        self.vault_watcher = None;
+        self.start_vault_watcher(window, cx);
+        self.refresh_after_sync(cx);
+    }
+
     pub(crate) fn switch_notes_folder(
         &mut self,
         new_dir: Option<PathBuf>,
@@ -619,6 +665,13 @@ impl NotesApp {
         let target = new_dir
             .clone()
             .unwrap_or_else(settings::default_notes_dir);
+        if let Some(path) = &self.settings.synced_folder
+            && let Err(err) = Store::validate_synced_folder(&target, path)
+            && err.kind() == std::io::ErrorKind::InvalidInput
+        {
+            self.fail("Could not change notes folder", err, cx);
+            return;
+        }
         if self.notes_arg.is_some() {
             if let Err(err) = Store::open(target) {
                 self.fail("Could not open folder", err, cx);
@@ -646,7 +699,7 @@ impl NotesApp {
         } else {
             None
         };
-        let new_store = match Store::open(target.clone()) {
+        let new_store = match Store::open_with_sync(target.clone(), self.settings.synced_folder.clone()) {
             Ok(store) => store,
             Err(err) => {
                 self.fail("Could not open folder", err, cx);
@@ -664,6 +717,9 @@ impl NotesApp {
         self.save_settings(cx);
         self.vault_watcher = None;
         self.store = new_store;
+        self.synced_available = self.store.active_synced_root().is_some();
+        self.reload_task = None;
+        self.reload_pending = false;
         self.current = None;
         self.loaded_revision = None;
         self.external_conflict = None;
@@ -1601,7 +1657,7 @@ impl NotesApp {
     }
 
     fn start_vault_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (watcher, changes) = match VaultWatcher::new(&self.store.root) {
+        let (watcher, changes) = match VaultWatcher::new(&self.store.root, self.store.active_synced_root()) {
             Ok(watch) => watch,
             Err(err) => {
                 self.status = format!("Could not watch the notes folder: {err}").into();
@@ -1634,7 +1690,14 @@ impl NotesApp {
     /// Save when the window loses focus; pick up outside edits when it regains it.
     fn on_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.is_window_active() {
-            self.sync_external_changes(window, cx);
+            if self.synced_available
+                && !self.vault_watcher.as_ref().is_some_and(|(_, w)| w.watching_synced())
+            {
+                self.vault_watcher = None;
+                self.start_vault_watcher(window, cx);
+            } else {
+                self.sync_external_changes(window, cx);
+            }
         } else {
             self.flush_save(cx);
         }
@@ -1646,27 +1709,32 @@ impl NotesApp {
             return;
         }
         let root = self.store.root.clone();
-        let scan_root = root.clone();
+        let synced_folder = self.store.synced_folder.clone();
+        let mut disk = Store { root, synced_folder, notes: Vec::new() };
         self.reload_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let (notes, folders) = cx.background_executor().spawn(async move {
-                let disk = Store {
-                    notes: Store::scan_disk_snapshot(&scan_root),
-                    root: scan_root,
-                };
+            let (disk, folders, synced_available) = cx.background_executor().spawn(async move {
+                disk.sync_from_disk();
                 let folders = disk.folders();
-                (disk.notes, folders)
+                let synced_available = disk.active_synced_root().is_some();
+                (disk, folders, synced_available)
             }).await;
             this.update_in(cx, |this, window, cx| {
                 this.reload_task = None;
                 if std::mem::take(&mut this.reload_pending) {
                     this.sync_external_changes(window, cx);
-                } else if this.store.root == root {
-                    let changed = this.store.apply_disk_snapshot(notes);
+                } else if this.store.root == disk.root && this.store.synced_folder == disk.synced_folder {
+                    let availability_changed = this.synced_available != synced_available;
+                    this.synced_available = synced_available;
+                    let changed = this.store.apply_disk_snapshot(disk.notes);
                     let current_changed = this.reconcile_current_note(window, cx, false);
-                    if changed || current_changed || this.folders != folders {
+                    if availability_changed || changed || current_changed || this.folders != folders {
                         this.folders = folders;
                         this.refresh_index(cx);
                         this.refresh_overlay(cx);
+                    }
+                    if availability_changed {
+                        this.vault_watcher = None;
+                        this.start_vault_watcher(window, cx);
                     }
                 }
             }).ok();
@@ -1742,9 +1810,8 @@ impl NotesApp {
     fn conflict_note_parts<'a>(&self, path: &'a Path) -> (&'a str, &'a str, String) {
         let title = path.file_stem().and_then(|name| name.to_str()).unwrap_or("Note");
         let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("md");
-        let folder = path.parent()
-            .and_then(|parent| parent.strip_prefix(&self.store.root).ok())
-            .map(|folder| folder.to_string_lossy().replace('\\', "/"))
+        let folder = self.store.relative_path(path)
+            .and_then(|relative| relative.rsplit_once('/').map(|(folder, _)| folder.to_string()))
             .unwrap_or_default();
         (title, ext, folder)
     }
@@ -1758,10 +1825,12 @@ impl NotesApp {
             if destination != path {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid note path"));
             }
-            if let Some(parent) = destination.parent() {
-                std::fs::create_dir_all(parent)?;
+            if let Some(index) = self.store.index_of(&destination) {
+                let revision = self.store.notes[index].revision.clone();
+                self.store.save_checked(&destination, &revision, &text)
+            } else {
+                self.store.save(&destination, &text)
             }
-            self.store.save(&destination, &text)
         });
         match result {
             Ok(()) => self.reload_conflicted_note(window, cx),
@@ -1777,11 +1846,22 @@ impl NotesApp {
         let (title, ext, folder) = self.conflict_note_parts(&path);
         let title = format!("{title} (conflict)");
         let text = self.editor.read(cx).value().to_string();
-        match self.store.create_with_content(&folder, &title, ext, &text) {
+        let from_synced = self
+            .store
+            .synced_folder
+            .as_deref()
+            .is_some_and(|root| path.starts_with(root));
+        let save_locally = from_synced && self.store.active_synced_root().is_none();
+        let folder = if save_locally { "" } else { &folder };
+        match self.store.create_with_content(folder, &title, ext, &text) {
             Ok(copy) => {
                 self.reload_conflicted_note(window, cx);
                 let name = copy.file_name().unwrap_or_default().to_string_lossy();
-                self.status = format!("Saved a copy as {name}").into();
+                self.status = if save_locally {
+                    format!("Saved local copy as {name}")
+                } else {
+                    format!("Saved a copy as {name}")
+                }.into();
                 cx.notify();
             }
             Err(err) => self.fail("Could not save copy", err, cx),
@@ -1985,7 +2065,13 @@ impl NotesApp {
         let path = match &self.task_view {
             TaskView::List(path) => path.clone(),
             TaskView::AllOpen => {
-                let inbox = self.store.root.join("Tasks").join("Inbox.md");
+                let inbox = match self.store.resolve_new_note_rel("Tasks", "Inbox", "md") {
+                    Ok(path) => path,
+                    Err(err) => {
+                        self.fail("Could not open Tasks/Inbox.md", err, cx);
+                        return;
+                    }
+                };
                 if self.store.index_of(&inbox).is_some() {
                     inbox
                 } else if inbox.exists() {
@@ -2387,11 +2473,15 @@ impl NotesApp {
             .item(Self::menu_item(app, path, "Delete", IconName::Trash, Self::delete_note))
     }
 
-    fn folder_menu(menu: PopupMenu, app: &WeakEntity<Self>, folder: &String) -> PopupMenu {
-        menu.item(Self::menu_item(app, folder, "New note here", IconName::FilePlus, Self::new_note_in))
+    fn folder_menu(menu: PopupMenu, app: &WeakEntity<Self>, folder: &String, synced: bool) -> PopupMenu {
+        let menu = menu
+            .item(Self::menu_item(app, folder, "New note here", IconName::FilePlus, Self::new_note_in))
             .item(Self::menu_item(app, folder, "New subfolder", IconName::FolderPlus, Self::new_subfolder))
-            .item(Self::menu_item(app, folder, "Rename…", IconName::Pencil, Self::rename_folder_prompt))
-            .item(Self::menu_item(app, folder, "Import files here", IconName::Import, Self::import_dialog))
+            .item(Self::menu_item(app, folder, "Import files here", IconName::Import, Self::import_dialog));
+        if synced {
+            return menu;
+        }
+        menu.item(Self::menu_item(app, folder, "Rename…", IconName::Pencil, Self::rename_folder_prompt))
             .separator()
             .item(Self::menu_item(app, folder, "Delete folder", IconName::Trash, Self::delete_folder_now))
     }
@@ -2483,19 +2573,30 @@ impl NotesApp {
                 .on_click(cx.listener(|this, _, window, cx| this.show_tasks(window, cx))),
         );
         rows = rows.child(header("FOLDERS"));
+        if let Some(name) = self.store.synced_name().filter(|_| !self.synced_available) {
+            rows = rows.child(
+                h_flex().px_3().h(px(32.)).gap_2().text_color(muted)
+                    .child("☁")
+                    .child(div().flex_1().min_w_0().truncate().child(name.to_string()))
+                    .child(div().text_xs().child("Unavailable")),
+            );
+        }
         for (i, folder) in self.folders.iter().enumerate() {
+            let synced = self.synced_available && self.store.synced_name() == Some(folder.as_str());
             let depth = folder.matches('/').count();
             let name = folder.rsplit('/').next().unwrap_or(folder).to_string();
             let filter = Filter::Folder(folder.clone());
             let icon = if self.filter == filter { IconName::FolderOpen } else { IconName::Folder };
             let dragged = DraggedFolder { folder: folder.clone(), name: name.clone().into() };
             let row = self
-                .side_row(("folder", i), icon, name, None, depth, filter, cx)
-                .on_drag(dragged, |d, _, _, cx| cx.new(|_| DragPreview(d.name.clone())));
+                .side_row(("folder", i), icon, if synced { format!("☁  {name}") } else { name }, None, depth, filter, cx)
+                .when(!synced, |row| {
+                    row.on_drag(dragged, |d, _, _, cx| cx.new(|_| DragPreview(d.name.clone())))
+                });
             let (app, menu_folder) = (cx.weak_entity(), folder.clone());
             rows = rows.child(
                 Self::drop_target(row, folder.clone(), cx)
-                    .context_menu(move |menu, _, _| Self::folder_menu(menu, &app, &menu_folder)),
+                    .context_menu(move |menu, _, _| Self::folder_menu(menu, &app, &menu_folder, synced)),
             );
         }
         rows = rows.child(header("TAGS"));
@@ -3395,7 +3496,7 @@ impl NotesApp {
                     .child(
                         Button::new("conflict-overwrite")
                             .small()
-                            .label("Overwrite disk")
+                            .label("Keep mine")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.overwrite_conflicted_note(window, cx);
                             })),
@@ -3403,7 +3504,7 @@ impl NotesApp {
                     .child(
                         Button::new("conflict-copy")
                             .small()
-                            .label("Save copy")
+                            .label("Save conflict copy")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save_conflict_copy(window, cx);
                             })),
@@ -3882,7 +3983,7 @@ fn main() {
     let folder_name = tray_folder_name(&root, &key);
     let (tray, commands) = tray::start(key, folder_name.as_deref(), settings.tray, icon_visible)
         .expect("failed to start the Windows tray and instance handler");
-    let store = Store::open(root.clone())
+    let store = Store::open_with_sync(root.clone(), settings.synced_folder.clone())
         .unwrap_or_else(|e| panic!("cannot open notes folder {}: {e}", root.display()));
 
     // The bundled icon set is needed by the editor's find/replace panel.

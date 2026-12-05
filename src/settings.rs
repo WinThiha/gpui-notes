@@ -191,6 +191,7 @@ impl Default for EditorSettings {
 #[serde(default)]
 pub struct Settings {
     pub version: u32,
+    pub synced_folder: Option<PathBuf>,
     pub general: GeneralSettings,
     pub appearance: AppearanceSettings,
     pub editor: EditorSettings,
@@ -204,6 +205,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: SETTINGS_VERSION,
+            synced_folder: None,
             general: GeneralSettings::default(),
             appearance: AppearanceSettings::default(),
             editor: EditorSettings::default(),

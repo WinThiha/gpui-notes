@@ -173,10 +173,23 @@ fn run() -> io::Result<()> {
         return Ok(());
     }
 
+    let root = root.or_else(|| {
+        env::var_os("NOTES_ROOT").filter(|root| !root.is_empty()).map(PathBuf::from)
+    });
+    let explicit_root = root.is_some();
+    let settings = load_settings();
     let root = root
-        .or_else(default_root)
+        .or_else(|| default_root(settings.as_ref()))
         .ok_or_else(|| io::Error::other("Set --root or NOTES_ROOT to a notes folder"))?;
-    let store = Store::open(root)?;
+    let synced_folder = if explicit_root {
+        None
+    } else {
+        settings.as_ref()
+            .and_then(|settings| settings["synced_folder"].as_str())
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    };
+    let store = Store::open_with_sync(root, synced_folder)?;
     Server::new(store, read_only).serve(io::stdin().lock(), io::stdout().lock())
 }
 
@@ -204,21 +217,19 @@ fn server_command_and_args(
     Ok((command, args))
 }
 
-fn default_root() -> Option<PathBuf> {
-    if let Some(root) = env::var_os("NOTES_ROOT").filter(|root| !root.is_empty()) {
-        return Some(root.into());
-    }
+fn load_settings() -> Option<Value> {
     let base = env::var_os("APPDATA")
         .filter(|base| !base.is_empty())
-        .or_else(|| env::var_os("LOCALAPPDATA").filter(|base| !base.is_empty()));
-    if let Some(base) = base {
-        let path = PathBuf::from(base).join("Notes").join("settings.json");
-        if let Ok(raw) = fs::read(path)
-            && let Ok(settings) = serde_json::from_slice::<Value>(&raw)
-            && let Some(dir) = settings["general"]["notes_dir"].as_str().filter(|dir| !dir.is_empty())
-        {
-            return Some(dir.into());
-        }
+        .or_else(|| env::var_os("LOCALAPPDATA").filter(|base| !base.is_empty()))?;
+    let path = PathBuf::from(base).join("Notes").join("settings.json");
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn default_root(settings: Option<&Value>) -> Option<PathBuf> {
+    if let Some(dir) = settings.and_then(|settings| settings["general"]["notes_dir"].as_str())
+        .filter(|dir| !dir.is_empty())
+    {
+        return Some(dir.into());
     }
     env::var_os("USERPROFILE")
         .filter(|home| !home.is_empty())
