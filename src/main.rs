@@ -308,6 +308,8 @@ pub(crate) struct NotesApp {
     task_selection: Option<usize>,
     tasks_focus: FocusHandle,
     task_input: Entity<InputState>,
+    task_edit_input: Entity<InputState>,
+    task_edit: Option<(TaskTarget, String)>,
     tasks_scroll: ScrollHandle,
 
     search: Entity<InputState>,
@@ -359,6 +361,7 @@ impl NotesApp {
             InputState::new(window, cx).placeholder("Filter shortcuts by action or key…")
         });
         let task_input = cx.new(|cx| InputState::new(window, cx));
+        let task_edit_input = cx.new(|cx| InputState::new(window, cx));
 
         let editor_sub = cx.subscribe_in(&editor, window, Self::on_editor_event);
         let weak_app = cx.weak_entity();
@@ -393,6 +396,7 @@ impl NotesApp {
                 }
             }),
             cx.subscribe_in(&task_input, window, Self::on_task_input),
+            cx.subscribe_in(&task_edit_input, window, Self::on_task_edit_input),
             cx.observe_window_activation(window, Self::on_activation),
         ];
         let controller = desktop.controller.clone();
@@ -475,6 +479,8 @@ impl NotesApp {
             task_selection: None,
             tasks_focus: cx.focus_handle(),
             task_input,
+            task_edit_input,
+            task_edit: None,
             tasks_scroll: ScrollHandle::new(),
             search,
             title,
@@ -564,6 +570,7 @@ impl NotesApp {
         if !self.flush_save(cx) {
             return;
         }
+        self.cancel_task_edit(window, cx);
         self.overlay = Overlay::None;
         self.recorder = None;
         self.zen = false;
@@ -870,6 +877,7 @@ impl NotesApp {
     }
 
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        self.task_edit = None;
         self.workspace = Workspace::Notes;
         self.recorder = None;
         self.return_to_tasks = None;
@@ -892,6 +900,7 @@ impl NotesApp {
         if !self.flush_save(cx) {
             return;
         }
+        self.cancel_task_edit(window, cx);
         self.workspace = Workspace::Notes;
         self.recorder = None;
         self.return_to_tasks = None;
@@ -1864,6 +1873,7 @@ impl NotesApp {
     }
 
     fn open_task_view(&mut self, view: TaskView, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_task_edit(window, cx);
         if self.workspace != Workspace::Tasks || self.task_view != view {
             self.task_selection = None;
             self.tasks_scroll = ScrollHandle::new();
@@ -1884,10 +1894,15 @@ impl NotesApp {
     }
 
     fn update_task_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let TaskView::List(path) = &self.task_view
-            && let Some(i) = self.store.index_of(path)
-        {
-            let placeholder = format!("Add a task to {}…", self.store.notes[i].title);
+        let placeholder = match &self.task_view {
+            TaskView::List(path) => self
+                .store
+                .index_of(path)
+                .map(|i| format!("Add a task to {}…", self.store.notes[i].title)),
+            TaskView::AllOpen => Some("Add a task to Inbox…".to_owned()),
+            TaskView::Completed | TaskView::Dropped => None,
+        };
+        if let Some(placeholder) = placeholder {
             self.task_input
                 .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
         }
@@ -1963,14 +1978,31 @@ impl NotesApp {
         if self.workspace != Workspace::Tasks || !matches!(event, InputEvent::PressEnter { .. }) {
             return;
         }
-        let TaskView::List(path) = &self.task_view else {
-            return;
-        };
-        let path = path.clone();
         let text = input.read(cx).value().trim().to_owned();
         if text.is_empty() {
             return;
         }
+        let path = match &self.task_view {
+            TaskView::List(path) => path.clone(),
+            TaskView::AllOpen => {
+                let inbox = self.store.root.join("Tasks").join("Inbox.md");
+                if self.store.index_of(&inbox).is_some() {
+                    inbox
+                } else if inbox.exists() {
+                    self.store.reload();
+                    inbox
+                } else {
+                    match self.store.create("Tasks", "Inbox") {
+                        Ok(path) => path,
+                        Err(err) => {
+                            self.fail("Could not create Tasks/Inbox.md", err, cx);
+                            return;
+                        }
+                    }
+                }
+            }
+            TaskView::Completed | TaskView::Dropped => return,
+        };
         match self.store.append_tasks(&path, &[text]) {
             Ok(_) => {
                 input.update(cx, |s, cx| s.set_value("", window, cx));
@@ -1979,6 +2011,83 @@ impl NotesApp {
             Err(err) => self.fail("Could not add task", err, cx),
         }
         self.update_task_note(&path, window, cx);
+    }
+
+    fn begin_task_edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.task_rows();
+        let Some(&(note, task)) = rows.get(index) else { return };
+        let target = TaskTarget::new(note, task.marker.clone());
+        let label = self
+            .store
+            .task_edit_label(&target.path, target.marker.clone())
+            .unwrap_or_else(|| task.label.clone());
+        self.task_selection = Some(index);
+        self.task_edit = Some((target, label.clone()));
+        self.task_edit_input.update(cx, |input, cx| {
+            input.set_value(label, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_task_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.task_edit.take().is_some() {
+            self.task_edit_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.focus_tasks(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn finish_task_edit(
+        &mut self,
+        save: bool,
+        refocus_tasks: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((target, original)) = self.task_edit.take() else { return };
+        let label = self.task_edit_input.read(cx).value().to_owned();
+        let trimmed = label.trim();
+        if save && !trimmed.is_empty() && trimmed != original.trim() {
+            let result = self.store.edit_task_label(
+                &target.path,
+                &target.revision,
+                target.marker.clone(),
+                &label,
+            );
+            match result {
+                Ok(()) => {
+                    self.status = SharedString::default();
+                    self.update_task_note(&target.path, window, cx);
+                }
+                Err(err) => {
+                    self.task_edit = Some((target, original));
+                    self.fail("Could not edit task", err, cx);
+                    return;
+                }
+            }
+        }
+        self.task_edit_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if refocus_tasks {
+            self.focus_tasks(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_task_edit_input(
+        &mut self,
+        _: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Blur) {
+            self.finish_task_edit(true, false, window, cx);
+        } else if matches!(event, InputEvent::PressEnter { .. }) {
+            self.finish_task_edit(true, true, window, cx);
+        }
     }
 
     fn edit_task_list(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1992,7 +2101,16 @@ impl NotesApp {
     }
 
     fn on_task_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.tasks_focus.is_focused(window) || self.overlay != Overlay::None {
+        if self.task_edit.is_some() {
+            if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                cx.stop_propagation();
+                self.cancel_task_edit(window, cx);
+            }
+            return;
+        }
+        if !self.tasks_focus.is_focused(window)
+            || self.overlay != Overlay::None
+        {
             return;
         }
         let modifiers = event.keystroke.modifiers;
@@ -2029,6 +2147,8 @@ impl NotesApp {
                 }
             } else if key == "enter" {
                 self.open_task(i, target, window, cx);
+            } else if matches!(key, "e" | "f2") {
+                self.begin_task_edit(i, window, cx);
             } else {
                 let change = match key {
                     "space" => TaskChange::Status(if task.is_open() {
@@ -2714,6 +2834,11 @@ impl NotesApp {
             }
             let target = TaskTarget::new(note, task.marker.clone());
             let open_target = target.clone();
+            let editing = self.task_edit.as_ref().is_some_and(|(edit, _)| {
+                edit.path == target.path
+                    && edit.marker == target.marker
+                    && edit.revision == target.revision
+            });
             let pill = |label: String, color| {
                 div()
                     .px_2()
@@ -2726,68 +2851,113 @@ impl NotesApp {
                     .child(label)
             };
             let mut controls = h_flex().gap_1().flex_wrap().flex_shrink_0();
-            for (id, label, shortcut, partner) in [
-                ("move-up", "↑", "Move task up (Alt+Up)", up[i]),
-                ("move-down", "↓", "Move task down (Alt+Down)", down[i]),
-            ] {
-                if let Some(j) = partner {
+            if editing {
+                controls = controls
+                    .child(
+                        Button::new("save-task-edit")
+                            .small()
+                            .ghost()
+                            .label("Save")
+                            .tooltip("Save task label (Enter)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.finish_task_edit(true, true, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("cancel-task-edit")
+                            .small()
+                            .ghost()
+                            .label("Cancel")
+                            .tooltip("Cancel editing (Esc)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_task_edit(window, cx)
+                            })),
+                    );
+            } else {
+                controls = controls
+                    .child(
+                        Button::new("open-task-note")
+                            .small()
+                            .ghost()
+                            .label("Open")
+                            .tooltip("Open note (Enter)")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_task(i, open_target.clone(), window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("edit-task-label")
+                            .small()
+                            .ghost()
+                            .label("Edit")
+                            .tooltip("Edit task label (E or F2)")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.begin_task_edit(i, window, cx)
+                            })),
+                    );
+                for (id, label, shortcut, partner) in [
+                    ("move-up", "↑", "Move task up (Alt+Up)", up[i]),
+                    ("move-down", "↓", "Move task down (Alt+Down)", down[i]),
+                ] {
+                    if let Some(j) = partner {
+                        let target = target.clone();
+                        let marker = rows[j].1.marker.clone();
+                        controls = controls.child(
+                            Button::new(id)
+                                .small()
+                                .ghost()
+                                .label(label)
+                                .tooltip(shortcut)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.move_task_row(i, target.clone(), marker.clone(), window, cx)
+                                })),
+                        );
+                    }
+                }
+                let changes = match &self.task_view {
+                    TaskView::List(_) | TaskView::AllOpen => vec![
+                        (
+                            "Drop",
+                            "Drop task (X)",
+                            TaskChange::Status(TaskStatus::Dropped),
+                        ),
+                        (
+                            "Done",
+                            "Mark done (Space)",
+                            TaskChange::Status(TaskStatus::Done),
+                        ),
+                    ],
+                    TaskView::Completed | TaskView::Dropped => vec![(
+                        "Add back",
+                        "Add back to open tasks (Space)",
+                        TaskChange::Status(TaskStatus::Open),
+                    )],
+                };
+                for (label, tooltip, change) in changes {
                     let target = target.clone();
-                    let marker = rows[j].1.marker.clone();
                     controls = controls.child(
-                        Button::new(id)
+                        Button::new(label)
                             .small()
                             .ghost()
                             .label(label)
-                            .tooltip(shortcut)
+                            .tooltip(tooltip)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.move_task_row(i, target.clone(), marker.clone(), window, cx)
+                                this.change_task_row(i, target.clone(), change, window, cx)
                             })),
                     );
                 }
-            }
-            let changes = match &self.task_view {
-                TaskView::List(_) | TaskView::AllOpen => vec![
-                    (
-                        "Drop",
-                        "Drop task (X)",
-                        TaskChange::Status(TaskStatus::Dropped),
-                    ),
-                    (
-                        "Done",
-                        "Mark done (Space)",
-                        TaskChange::Status(TaskStatus::Done),
-                    ),
-                ],
-                TaskView::Completed | TaskView::Dropped => vec![(
-                    "Add back",
-                    "Add back to open tasks (Space)",
-                    TaskChange::Status(TaskStatus::Open),
-                )],
-            };
-            for (label, tooltip, change) in changes {
-                let target = target.clone();
-                controls = controls.child(
-                    Button::new(label)
-                        .small()
-                        .ghost()
-                        .label(label)
-                        .tooltip(tooltip)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.change_task_row(i, target.clone(), change, window, cx)
-                        })),
-                );
-            }
-            if matches!(self.task_view, TaskView::Dropped) {
-                let target = target.clone();
-                controls = controls.child(
-                    Button::new("Delete")
-                        .small()
-                        .ghost()
-                        .label("Delete")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.delete_task_row(i, target.clone(), window, cx)
-                        })),
-                );
+                if matches!(self.task_view, TaskView::Dropped) {
+                    let target = target.clone();
+                    controls = controls.child(
+                        Button::new("Delete")
+                            .small()
+                            .ghost()
+                            .label("Delete")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.delete_task_row(i, target.clone(), window, cx)
+                            })),
+                    );
+                }
             }
             list = list.child(
                 h_flex()
@@ -2807,15 +2977,29 @@ impl NotesApp {
                             .flex_1()
                             .min_w(px(150.))
                             .gap_1()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_task(i, open_target.clone(), window, cx)
-                            }))
-                            .child(
-                                div()
-                                    .when(task.checked, |el| el.text_color(muted))
-                                    .child(task.label.clone()),
-                            )
+                            .when(!editing, |el| {
+                                el.cursor_pointer().on_click(cx.listener(
+                                    move |this, event: &ClickEvent, window, cx| {
+                                        if event.click_count() >= 2 {
+                                            this.begin_task_edit(i, window, cx);
+                                        } else {
+                                            this.task_selection = Some(i);
+                                            this.focus_tasks(window, cx);
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                            })
+                            .when(!editing, |el| {
+                                el.child(
+                                    div()
+                                        .when(task.checked, |el| el.text_color(muted))
+                                        .child(task.label.clone()),
+                                )
+                            })
+                            .when(editing, |el| {
+                                el.child(Input::new(&self.task_edit_input).small())
+                            })
                             .child(
                                 h_flex()
                                     .gap_1()
@@ -2932,6 +3116,7 @@ impl NotesApp {
                                     .ghost()
                                     .label("Back to Notes")
                                     .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_task_edit(window, cx);
                                         this.workspace = Workspace::Notes;
                                         if this.current.is_some() && this.preview.is_none() {
                                             this.focus_editor(window, cx);
@@ -2950,7 +3135,7 @@ impl NotesApp {
                     .min_w_0()
                     .h_full()
                     .child(header)
-                    .when(list_note.is_some(), |el| {
+                    .when(matches!(self.task_view, TaskView::List(_) | TaskView::AllOpen), |el| {
                         el.child(div().px_4().pb_3().child(Input::new(&self.task_input)))
                     })
                     .children(self.render_status(cx))

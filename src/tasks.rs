@@ -125,6 +125,101 @@ pub fn index(text: &str) -> Vec<NoteTask> {
     tasks
 }
 
+/// Return the raw editable text on a task's marker line, excluding valid inline
+/// date metadata and any continuation lines. The marker range must come from
+/// `index` for the same source text.
+pub fn editable_task_label(text: &str, marker: Range<usize>) -> Option<String> {
+    let task = index(text).into_iter().find(|task| task.marker == marker)?;
+    let line = text.get(task.line.clone())?;
+    let marker_end = marker.end.checked_sub(task.line.start)?;
+    let tail = line.get(marker_end..)?.trim_start();
+
+    let mut removals: Vec<Range<usize>> = Vec::new();
+    for (start, token) in tail.split_whitespace().scan(0, |offset, token| {
+        let start = tail[*offset..].find(token)? + *offset;
+        *offset = start + token.len();
+        Some((start, token))
+    }) {
+        if ["due", "defer"].into_iter().any(|key| date_token(token, key).is_some()) {
+            let mut end = start + token.len();
+            while tail.get(end..).and_then(|rest| rest.chars().next()).is_some_and(char::is_whitespace) {
+                end += tail[end..].chars().next()?.len_utf8();
+            }
+            let start = if end == start + token.len() {
+                let mut start = start;
+                while start > 0 {
+                    let ch = tail[..start].chars().next_back()?;
+                    if !ch.is_whitespace() { break; }
+                    start -= ch.len_utf8();
+                }
+                start
+            } else { start };
+            if let Some(prev) = removals.last_mut()
+                && start <= prev.end
+            {
+                prev.end = prev.end.max(end);
+            } else {
+                removals.push(start..end);
+            }
+        }
+    }
+
+    let mut label = tail.to_owned();
+    for range in removals.into_iter().rev() {
+        label.replace_range(range, "");
+    }
+    Some(label.trim().to_owned())
+}
+
+/// Replace a task's visible label while retaining its checklist prefix and
+/// valid inline date metadata. The marker range must come from `index` for the
+/// same source text.
+pub fn set_task_label(text: &str, marker: Range<usize>, new_label: &str) -> Option<String> {
+    let new_label = new_label.trim();
+    if new_label.is_empty() {
+        return None;
+    }
+
+    let task = index(text).into_iter().find(|task| task.marker == marker)?;
+    let line = text.get(task.line.clone())?;
+    let marker_end = marker.end.checked_sub(task.line.start)?;
+    let tail = line.get(marker_end..)?;
+    let leading_len = tail
+        .char_indices()
+        .take_while(|(_, ch)| ch.is_whitespace())
+        .map(|(offset, ch)| offset + ch.len_utf8())
+        .last()
+        .unwrap_or(0);
+    let prefix = &tail[..leading_len];
+    let content = &tail[leading_len..];
+
+    let mut date_tokens = Vec::new();
+    for part in content.split_inclusive(char::is_whitespace) {
+        let token = part.trim_end();
+        if ["due", "defer"]
+            .into_iter()
+            .any(|key| date_token(token, key).is_some())
+        {
+            date_tokens.push(token);
+        }
+    }
+
+    let mut updated = String::with_capacity(text.len() + new_label.len());
+    updated.push_str(&text[..task.line.start]);
+    updated.push_str(&line[..marker_end]);
+    updated.push_str(prefix);
+    if prefix.is_empty() {
+        updated.push(' ');
+    }
+    updated.push_str(new_label);
+    for token in date_tokens {
+        updated.push(' ');
+        updated.push_str(token);
+    }
+    updated.push_str(&text[task.line.end..]);
+    Some(updated)
+}
+
 fn collect(
     node: &Node,
     text: &str,
@@ -487,6 +582,83 @@ mod tests {
 
         assert_eq!(tasks[4].label, "Keep");
         assert_eq!(tasks[4].due, SimpleDate::parse("2027-01-20"));
+    }
+
+    #[test]
+    fn edits_task_label_preserving_prefix_metadata_and_line_ending() {
+        for (text, expected) in [
+            ("- [ ] Old label\n", "- [ ] New label\n"),
+            (
+                ">   12. [x] Old label  due:2027-01-10 defer:2027-01-12\r\n",
+                ">   12. [x] New label due:2027-01-10 defer:2027-01-12\r\n",
+            ),
+            (
+                "  - [-]\tOld label due:2028-02-29\n",
+                "  - [-]\tNew label due:2028-02-29\n",
+            ),
+        ] {
+            let task = &index(text)[0];
+            assert_eq!(
+                set_task_label(text, task.marker.clone(), " New label ").as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn editing_raw_markdown_task_label_preserves_link_destination() {
+        let text = "- [ ] Read [the guide](guide.md)\n";
+        let task = &index(text)[0];
+        let label = editable_task_label(text, task.marker.clone()).unwrap();
+        assert_eq!(label, "Read [the guide](guide.md)");
+        assert_eq!(
+            set_task_label(text, task.marker.clone(), &label).as_deref(),
+            Some(text)
+        );
+
+        let edited = set_task_label(text, task.marker.clone(), "Review [the guide](guide.md)")
+            .unwrap();
+        assert_eq!(edited, "- [ ] Review [the guide](guide.md)\n");
+        assert!(edited.contains("(guide.md)"));
+    }
+
+    #[test]
+    fn editing_task_label_excludes_continuation_lines() {
+        let text = "- [ ] Call\n  Alice\n";
+        let task = &index(text)[0];
+        let label = editable_task_label(text, task.marker.clone()).unwrap();
+        assert_eq!(label, "Call");
+        assert_eq!(
+            set_task_label(text, task.marker.clone(), &label).as_deref(),
+            Some(text)
+        );
+
+        let edited = set_task_label(text, task.marker.clone(), "Email").unwrap();
+        assert_eq!(edited, "- [ ] Email\n  Alice\n");
+        assert_eq!(edited.matches("Alice").count(), 1);
+    }
+
+    #[test]
+    fn editable_task_label_handles_adjacent_due_and_defer_dates() {
+        let text = "- [ ] Call due:2027-01-10 defer:2027-01-12\n";
+        let task = &index(text)[0];
+        let label = editable_task_label(text, task.marker.clone()).unwrap();
+        assert_eq!(label, "Call");
+        assert_eq!(
+            set_task_label(text, task.marker.clone(), "Email").as_deref(),
+            Some("- [ ] Email due:2027-01-10 defer:2027-01-12\n")
+        );
+    }
+
+    #[test]
+    fn rejects_empty_task_labels_and_unknown_markers() {
+        let text = "- [ ] Existing\n";
+        let marker = index(text)[0].marker.clone();
+        assert_eq!(set_task_label(text, marker.clone(), " \t "), None);
+        assert_eq!(
+            set_task_label(text, marker.start..marker.end + 1, "Updated"),
+            None
+        );
     }
 
     #[test]
