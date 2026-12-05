@@ -742,6 +742,39 @@ impl Store {
         self.write_checked(i, path, revision, raw)
     }
 
+    pub fn edit_task_label(
+        &mut self,
+        path: &Path,
+        expected_revision: &[u8],
+        marker: Range<usize>,
+        new_label: &str,
+    ) -> io::Result<()> {
+        let (i, task_idx) = self.resolve_task(path, expected_revision, marker)?;
+        if new_label.trim().is_empty() {
+            return Err(invalid_input("Task label cannot be empty."));
+        }
+        if new_label.contains(['\r', '\n']) {
+            return Err(invalid_input("Task label must be a single line."));
+        }
+        let text = std::str::from_utf8(expected_revision).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "Task note is not valid UTF-8.")
+        })?;
+        let raw_marker = tasks::index(text)
+            .get(task_idx)
+            .map(|task| task.marker.clone())
+            .ok_or_else(stale_task)?;
+        let updated = tasks::set_task_label(text, raw_marker, new_label).ok_or_else(stale_task)?;
+        if updated.as_bytes() == expected_revision {
+            return Ok(());
+        }
+        self.write_checked(i, path, expected_revision, updated.into_bytes())
+    }
+
+    pub fn task_edit_label(&self, path: &Path, marker: Range<usize>) -> Option<String> {
+        let note = self.notes.get(self.index_of(path)?)?;
+        tasks::editable_task_label(&note.content, marker)
+    }
+
     /// Swap two task items in the same checklist section, preserving surrounding
     /// text and line endings. Returns the moved task's new marker start offset.
     pub fn swap_tasks(
@@ -2029,6 +2062,61 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn edits_task_labels_preserving_checkbox_metadata_indentation_and_crlf() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Checklist.md");
+        fs::write(
+            &path,
+            "  - [ ] First due:2027-01-01\r\n  - [x] Second due:2027-01-02\r\n  - [-] Third due:2027-01-03\r\n",
+        )?;
+        let mut store = Store::open(dir.path().to_owned())?;
+        let stale = Arc::clone(&store.notes[store.index_of(&path).unwrap()].revision);
+        for (index, expected) in [
+            "  - [ ] Updated due:2027-01-01\r\n",
+            "  - [x] Updated due:2027-01-02\r\n",
+            "  - [-] Updated due:2027-01-03\r\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let note_index = store.index_of(&path).unwrap();
+            let revision = Arc::clone(&store.notes[note_index].revision);
+            let marker = store.notes[note_index].tasks[index].marker.clone();
+            assert_eq!(
+                fs::read(&path)?,
+                revision.as_ref(),
+                "revision before task {index}"
+            );
+            assert!(
+                store.resolve_task(&path, &revision, marker.clone()).is_ok(),
+                "resolve task {index}"
+            );
+            store
+                .edit_task_label(&path, &revision, marker, " Updated ")
+                .unwrap_or_else(|err| panic!("editing task {index}: {err}"));
+            assert!(String::from_utf8_lossy(&fs::read(&path)?).contains(expected));
+        }
+        let note_index = store.index_of(&path).unwrap();
+        let marker = store.notes[note_index].tasks[0].marker.clone();
+        assert!(
+            store
+                .edit_task_label(&path, &stale, marker.clone(), "Stale")
+                .is_err()
+        );
+        let revision = Arc::clone(&store.notes[note_index].revision);
+        assert!(
+            store
+                .edit_task_label(&path, &revision, marker, " \t ")
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(&path)?,
+            b"  - [ ] Updated due:2027-01-01\r\n  - [x] Updated due:2027-01-02\r\n  - [-] Updated due:2027-01-03\r\n"
+        );
         Ok(())
     }
 
