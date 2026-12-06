@@ -12,7 +12,7 @@ You need Windows 10 or 11. Nothing else has to be installed first, and no admini
 2. Select **Add a Start menu shortcut (Ctrl+Alt+N)** if you want the shortcut and hotkey. Select **Start Notes minimized when Windows starts** to launch Notes when you sign in. Both options are off by default on a fresh install.
 3. Choose **Install**, then **Finish** to launch Notes. You can also open `%LOCALAPPDATA%\Programs\Notes\notes.exe` directly.
 
-Notes checks for new releases on startup (and via **Check updates** at the bottom of the sidebar). When an update is available, click **Update** to download, verify its SHA-256 checksum, and restart automatically — or close Notes and run the newer setup wizard manually. To uninstall, open Windows **Settings → Apps**, find **Notes**, and choose **Uninstall**. Your note files are kept.
+Notes checks for new releases on startup (and via **Check for updates** in **Settings → General**). When an update is available, click **Update** to download, verify its SHA-256 checksum, and restart automatically — or close Notes and run the newer setup wizard manually. To uninstall, open Windows **Settings → Apps**, find **Notes**, and choose **Uninstall**. Your note files are kept.
 
 For the portable version, download **notes.exe** from the same release and open it directly.
 
@@ -103,8 +103,7 @@ Press **Ctrl+,** or select **Settings** in the sidebar to open the Settings dial
 - **Folders**: subfolders of the notes folder show up as a tree in the sidebar. Right-click a folder to rename it, delete it, add a note or subfolder, or import files into it. Drag a folder onto another to move it.
 - **Organise notes**: right-click a note to move it, copy it to another folder, duplicate it or delete it, or drag it onto a folder.
 - **Import**: Ctrl+O, or dropping files from Explorer onto the window or a folder, copies existing `.md` / `.txt` files into the selected folder. The originals are left alone.
-- **Markdown preview**: Ctrl+Shift+V shows a rendered `.md` note. Click a checkbox to complete or reopen its task.
-- **Tasks**: Collect checklist items across notes and jump to their source. See [Using Tasks](#using-tasks).
+- **Markdown preview**: Ctrl+Shift+V shows a rendered `.md` note. Click a checkbox to toggle it directly in the note.
 - **Tags**: write `#tag` anywhere in a note and it appears in the sidebar with a count.
 - **VS Code-style editor**: line numbers, find and replace, multiple cursors, line move/copy/delete.
 - **Autosave** about half a second after you stop typing. Windows line endings are kept.
@@ -112,13 +111,6 @@ Press **Ctrl+,** or select **Settings** in the sidebar to open the Settings dial
 - **Settings & custom shortcuts** (`Ctrl+,` or the gear icon at the bottom of the sidebar): configure the default notes folder, startup update check, panel persistence, theme (System / Light / Dark), editor soft wrap, line numbers, font size, autosave delay, and custom keyboard shortcuts (including 2-key chords like `Ctrl+K Z`) with conflict detection. Preferences are saved in `%APPDATA%\Notes\settings.json`.
 - **Safe delete**: deleted notes and folders move to a hidden `.trash` folder inside the notes folder.
 - **One window per folder**: starting the app again for the same folder uses its existing window.
-
-## Using Tasks
-
-1. In a Markdown or text note, select several lines and choose **Make tasks**. Each nonblank line becomes a checklist item. Existing checkboxes keep their state. With no selection, the command uses the current line. On a blank line, type the task after the new marker.
-2. Select **Tasks** below **All notes**. Its sidebar count shows how many tasks are open. The **Open** and **Completed** filters each show their own count.
-3. Choose **Done** to complete a task or **Add back** to reopen it. The button stays in place briefly while the row fades, so you can click again to reverse the change.
-4. Click the task text to open its source line. Choose **Back to Tasks** to return to the list. From the keyboard, use the arrow keys to select a task, **Alt+Up/Down** (or the row **↑** / **↓** buttons) to reorder open tasks within the same checklist, **Space** to toggle it, and **Enter** to open its source.
 
 ## Shortcuts
 

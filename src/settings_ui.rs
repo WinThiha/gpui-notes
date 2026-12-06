@@ -8,8 +8,6 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, h
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::NotesApp;
-use crate::effective_tray;
 use crate::settings::{
     AUTOSAVE_PRESETS_MS, CloseAction, MAX_BINDINGS_PER_ACTION, MAX_FONT_SIZE, MIN_FONT_SIZE,
     MinimizeAction, RelaunchAction, ThemePreference, TrayClick, default_notes_dir,
@@ -20,6 +18,8 @@ use crate::shortcuts::{
     find_conflicts, format_binding, is_customized, keystroke_to_stroke, remove_binding,
     reset_all_shortcuts, reset_shortcut, set_binding, validate_sequence,
 };
+use crate::updater::CURRENT_VERSION;
+use crate::{NotesApp, UpdateState, effective_tray};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -423,7 +423,72 @@ impl NotesApp {
             ),
         ];
 
+        let (updates_desc, updates_ctrl): (String, AnyElement) = match &self.update_state {
+            UpdateState::Idle => (
+                format!("v{CURRENT_VERSION}"),
+                Button::new("settings-check-updates")
+                    .small()
+                    .outline()
+                    .label("Check for updates")
+                    .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(true, cx)))
+                    .into_any_element(),
+            ),
+            UpdateState::Checking => (
+                format!("v{CURRENT_VERSION} · Checking for updates…"),
+                Button::new("settings-check-updates")
+                    .small()
+                    .outline()
+                    .disabled(true)
+                    .label("Checking…")
+                    .into_any_element(),
+            ),
+            UpdateState::UpToDate => (
+                format!("v{CURRENT_VERSION} · Up to date"),
+                Button::new("settings-check-updates")
+                    .small()
+                    .outline()
+                    .label("Check for updates")
+                    .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(true, cx)))
+                    .into_any_element(),
+            ),
+            UpdateState::Available(info) => {
+                let info_for_click = info.clone();
+                let label = format!("Update to v{}", info.version);
+                (
+                    format!("v{CURRENT_VERSION} · v{} available", info.version),
+                    Button::new("settings-install-update")
+                        .small()
+                        .primary()
+                        .label(label)
+                        .tooltip("Download, verify SHA-256, and restart with the new version")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.install_update(info_for_click.clone(), cx)
+                        }))
+                        .into_any_element(),
+                )
+            }
+            UpdateState::Installing(new_version) => (
+                format!("v{CURRENT_VERSION} · Updating to v{new_version}…"),
+                Button::new("settings-install-update")
+                    .small()
+                    .outline()
+                    .disabled(true)
+                    .label("Updating…")
+                    .into_any_element(),
+            ),
+            UpdateState::Error(err) => (
+                format!("v{CURRENT_VERSION} · {err}"),
+                Button::new("settings-retry-updates")
+                    .small()
+                    .outline()
+                    .label("Retry")
+                    .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(true, cx)))
+                    .into_any_element(),
+            ),
+        };
+
         let behavior_rows = vec![
+            self.render_setting_row("Updates", updates_desc, updates_ctrl, cx),
             self.render_setting_row(
                 "Check for updates on startup",
                 "Look for newer GitHub Releases automatically when Notes launches.",
@@ -902,7 +967,7 @@ impl NotesApp {
         );
 
         let query = self.shortcut_filter.read(cx).value().trim().to_lowercase();
-        let has_overrides = !self.settings.shortcuts.is_empty();
+        let has_overrides = SHORTCUTS.iter().any(|s| is_customized(&self.settings, s.id));
 
         let mut sections: Vec<AnyElement> = Vec::new();
 

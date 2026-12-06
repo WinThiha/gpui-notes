@@ -39,7 +39,6 @@ actions!(
     notes,
     [
         OpenSettings,
-        OpenTasks,
         QuickOpen,
         NewNote,
         NewFolder,
@@ -116,9 +115,6 @@ pub const BUILTIN_SHORTCUTS: &[BuiltinShortcut] = &[
     BuiltinShortcut { label: "Undo", keys: "Ctrl+Z", scope: "Editor" },
     BuiltinShortcut { label: "Redo", keys: "Ctrl+Y / Ctrl+Shift+Z", scope: "Editor" },
     BuiltinShortcut { label: "Add cursor above / below", keys: "Ctrl+Alt+↑ / ↓", scope: "Editor" },
-    BuiltinShortcut { label: "Select task", keys: "↑ / ↓", scope: "Tasks" },
-    BuiltinShortcut { label: "Reorder open task", keys: "Alt+↑ / ↓", scope: "Tasks" },
-    BuiltinShortcut { label: "Toggle / open selected task", keys: "Space / Enter", scope: "Tasks" },
 ];
 
 pub const SHORTCUTS: &[ShortcutSpec] = &[
@@ -140,15 +136,6 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         defaults: &["ctrl-p", "ctrl-shift-f"],
         action_name: || QuickOpen.name(),
         build_binding: |k, ctx| KeyBinding::new(k, QuickOpen, ctx),
-    },
-    ShortcutSpec {
-        id: "open_tasks",
-        label: "Open tasks",
-        category: ShortcutCategory::Navigation,
-        context: None,
-        defaults: &[],
-        action_name: || OpenTasks.name(),
-        build_binding: |k, ctx| KeyBinding::new(k, OpenTasks, ctx),
     },
     ShortcutSpec {
         id: "go_to_line",
@@ -809,14 +796,14 @@ mod tests {
         assert_eq!(conflicts[0].action_id, "new_note");
         assert!(!conflicts[0].is_prefix_collision);
 
-        // Multiple chord prefix collisions (ctrl-k z on toggle_zen + ctrl-k a on open_tasks).
-        set_binding(&mut settings, "open_tasks", None, Some("ctrl-k a".into()));
+        // Multiple chord prefix collisions (ctrl-k z on toggle_zen + ctrl-k a on go_to_line).
+        set_binding(&mut settings, "go_to_line", None, Some("ctrl-k a".into()));
         let prefix_conflicts = find_conflicts(&settings, "quick_open", Some(0), "ctrl-k");
         assert_eq!(prefix_conflicts.len(), 2);
         assert!(prefix_conflicts.iter().all(|c| c.is_prefix_collision));
 
         // Self-collision: adding ctrl-k as 2nd slot on toggle_zen (which has ctrl-k z,
-        // plus open_tasks still has ctrl-k a).
+        // plus go_to_line still has ctrl-k a).
         let self_conflicts = find_conflicts(&settings, "toggle_zen", None, "ctrl-k");
         assert_eq!(self_conflicts.len(), 2);
         assert!(self_conflicts
@@ -829,7 +816,7 @@ mod tests {
         assert_eq!(mod_conflicts[0].action_id, "copy_lines_up");
 
         // No conflict on unused key.
-        assert!(find_conflicts(&settings, "open_tasks", None, "ctrl-shift-t").is_empty());
+        assert!(find_conflicts(&settings, "go_to_line", None, "ctrl-shift-t").is_empty());
     }
 
     #[core::prelude::v1::test]
@@ -845,13 +832,13 @@ mod tests {
     #[core::prelude::v1::test]
     fn reset_shortcut_clears_conflicts_on_other_actions() {
         let mut settings = Settings::default();
-        // Reassign ctrl-n from new_note to open_tasks.
+        // Reassign ctrl-n from new_note to go_to_line.
         remove_binding(&mut settings, "new_note", "ctrl-n");
-        set_binding(&mut settings, "open_tasks", None, Some("ctrl-n".into()));
+        set_binding(&mut settings, "go_to_line", None, Some("ctrl-n".into()));
 
-        // Resetting new_note restores ctrl-n and removes ctrl-n from open_tasks.
+        // Resetting new_note restores ctrl-n and removes ctrl-n from go_to_line.
         reset_shortcut(&mut settings, "new_note");
         assert_eq!(active_bindings(&settings, "new_note"), vec!["ctrl-n"]);
-        assert!(active_bindings(&settings, "open_tasks").is_empty());
+        assert_eq!(active_bindings(&settings, "go_to_line"), vec!["ctrl-g"]);
     }
 }

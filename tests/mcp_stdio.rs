@@ -126,7 +126,7 @@ fn handshake_and_resources() {
     assert_eq!(client.request("ping", json!({}))["result"], json!({}));
     let list = client.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 7);
     assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"
         && t["annotations"]["readOnlyHint"].is_boolean()
         && t["annotations"]["destructiveHint"].is_boolean()
@@ -134,7 +134,7 @@ fn handshake_and_resources() {
     let resources = client.request("resources/list", json!({}));
     assert_eq!(
         resources["result"]["resources"].as_array().unwrap().len(),
-        3
+        1
     );
     let templates = client.request("resources/templates/list", json!({}));
     assert_eq!(
@@ -232,82 +232,6 @@ fn note_crud_revision_conflicts_and_disk_sync() {
 }
 
 #[test]
-fn task_mutations_and_status_filters() {
-    let root = tempfile::tempdir().unwrap();
-    fs::write(
-        root.path().join("Planning.md"),
-        "# Tasks\n\n- [ ] First\n- [ ] Second\n\n# Notes\n",
-    )
-    .unwrap();
-    let mut client = Client::start(root.path(), false);
-    client.tool("create_note", json!({"title":"Inbox","folder":"Tasks"}));
-    let inbox = client.tool(
-        "add_task",
-        json!({"note_path":"Tasks/Inbox.md","label":"Inbox task"}),
-    );
-    assert_eq!(inbox["note_path"], "Tasks/Inbox.md");
-    assert_eq!(inbox["task"]["label"], "Inbox task");
-    let listed = client.tool("list_notes", json!({}));
-    assert_eq!(listed["total"], 2);
-
-    let added = client.tool(
-        "add_task",
-        json!({"note_path":"Planning.md","label":"Scheduled",
-        "heading":"Tasks","due":"2099-04-05"}),
-    );
-    assert_eq!(added["task"]["due"], "2099-04-05");
-    assert_eq!(client.tool("list_tasks", json!({"status":"open"}))["tasks"].as_array().unwrap().len(), 4);
-    assert!(
-        fs::read_to_string(root.path().join("Planning.md"))
-            .unwrap()
-            .find("Scheduled")
-            .unwrap()
-            < fs::read_to_string(root.path().join("Planning.md"))
-                .unwrap()
-                .find("# Notes")
-                .unwrap()
-    );
-    let changed = client.tool(
-        "update_task",
-        json!({"note_path":"Planning.md","revision":added["revision"],
-        "marker_start":added["task"]["marker_start"],"marker_end":added["task"]["marker_end"],
-        "status":"done"}),
-    );
-    assert_eq!(changed["task"]["status"], "done");
-    assert!(fs::read_to_string(root.path().join("Planning.md"))
-        .unwrap().contains("- [x] Scheduled due:2099-04-05"));
-    let stale = client.call(
-        "update_task",
-        json!({"note_path":"Planning.md","revision":added["revision"],
-        "marker_start":added["task"]["marker_start"],"marker_end":added["task"]["marker_end"],
-        "checked":false}),
-        true,
-    );
-    assert_eq!(stale["current_revision"], changed["revision"]);
-    let completed = client.resource_json("notes://tasks/completed");
-    assert_eq!(completed["tasks"][0]["label"], "Scheduled");
-    assert_eq!(client.tool("list_tasks", json!({"status":"done"}))["tasks"].as_array().unwrap().len(), 1);
-    assert_eq!(client.tool("list_tasks", json!({"status":"dropped"}))["tasks"].as_array().unwrap().len(), 0);
-    assert_eq!(client.tool("list_tasks", json!({"status":"all"}))["tasks"].as_array().unwrap().len(), 4);
-
-    let open = client.tool("list_tasks", json!({"note_path":"Planning.md"}));
-    let first = &open["tasks"][0];
-    assert_eq!(first["label"], "First");
-    assert_eq!(first["line_number"], 3);
-    assert_eq!(first["reorderable"], true);
-    let moved = client.tool(
-        "reorder_task",
-        json!({"note_path":"Planning.md","revision":first["revision"],
-        "marker_start":first["marker_start"],"marker_end":first["marker_end"],"direction":"down"}),
-    );
-    let open = client.tool("list_tasks", json!({"note_path":"Planning.md"}));
-    assert_eq!(open["tasks"][0]["label"], "Second");
-    assert_eq!(open["tasks"][1]["label"], "First");
-    assert_eq!(open["tasks"][1]["marker_start"], moved["new_marker_start"]);
-    assert_eq!(open["tasks"][1]["marker_end"], moved["new_marker_end"]);
-}
-
-#[test]
 fn private_notes_are_hidden_even_after_external_changes() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir_all(root.path().join("Private/Nested")).unwrap();
@@ -331,29 +255,10 @@ fn private_notes_are_hidden_even_after_external_changes() {
             .len(),
         1
     );
-    assert_eq!(
-        client.tool("list_tasks", json!({"status":"all"}))["tasks"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
     let index = client.resource_json("notes://index");
     assert_eq!(index["note_count"], 1);
     assert_eq!(index["folders"], json!([]));
     assert_eq!(index["tags"], json!({"public":1}));
-    assert_eq!(index["open_tasks"], 1);
-    assert_eq!(
-        client.resource_json("notes://tasks/open")["tasks"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        client.resource_json("notes://tasks/completed")["tasks"],
-        json!([])
-    );
     for path in ["Private/Nested/Hidden.md", "Tagged.md", "Missing.md"] {
         assert_eq!(
             client.call("read_note", json!({"path":path}), true)["message"],
@@ -404,19 +309,7 @@ fn private_tags_are_rejected_before_writing() {
     let note = root.path().join("Visible.md");
     fs::write(&note, "Keep #privXYZate").unwrap();
     let mut client = Client::start(root.path(), false);
-    let private_label = json!({"note_path":"Visible.md","label":"Hide the note #PRIVATE"});
-    assert_eq!(
-        client.call("add_task", private_label.clone(), true)["message"],
-        "Task labels cannot include #private via MCP"
-    );
-    client.tool("add_task", json!({"note_path":"Visible.md","label":"Keep this task"}));
     let note_bytes = fs::read(&note).unwrap();
-    assert_eq!(
-        client.call("add_task", private_label, true)["message"],
-        "Task labels cannot include #private via MCP"
-    );
-    assert_eq!(fs::read(&note).unwrap(), note_bytes);
-    assert_eq!(client.tool("list_tasks", json!({}))["tasks"][0]["label"], "Keep this task");
 
     let revision = client.tool("read_note", json!({"path":"Visible.md"}))["revision"].clone();
     for (tool, args) in [
@@ -475,7 +368,7 @@ fn read_only_mode_and_config() {
     let mut client = Client::start(root.path(), true);
     let response = client.request("tools/list", json!({}));
     let tools = response["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 3);
     assert!(
         tools
             .iter()
@@ -483,10 +376,6 @@ fn read_only_mode_and_config() {
     );
     assert_eq!(
         client.call("create_note", json!({"title":"No"}), true)["message"],
-        "Server is in read-only mode"
-    );
-    assert_eq!(
-        client.call("add_task", json!({"label":"No"}), true)["message"],
         "Server is in read-only mode"
     );
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
