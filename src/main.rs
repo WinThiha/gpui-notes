@@ -190,6 +190,7 @@ pub(crate) struct NotesApp {
     reload_task: Option<Task<()>>,
     reload_pending: bool,
     status: SharedString,
+    status_task: Option<Task<()>>,
     pub(crate) desktop: Desktop,
     _tray_commands: Task<()>,
 
@@ -352,6 +353,7 @@ impl NotesApp {
             reload_pending: false,
             vault_watcher: None,
             status: settings_warning.map(Into::into).unwrap_or_default(),
+            status_task: None,
             desktop,
             _tray_commands: tray_commands,
             show_sidebar,
@@ -394,7 +396,7 @@ impl NotesApp {
         if let Err(err) = settings::save_to(path, &self.settings) {
             self.fail("Could not save settings", err, cx);
         } else {
-            self.status = SharedString::default();
+            self.clear_status(cx);
         }
     }
 
@@ -553,8 +555,7 @@ impl NotesApp {
             }
             self.settings.general.notes_dir = new_dir;
             self.save_settings(cx);
-            self.status = "Saved default folder (active session uses command-line folder)".into();
-            cx.notify();
+            self.set_status("Saved default folder (active session uses command-line folder)", cx);
             return;
         }
         let current_key = single::instance_key(&self.store.root);
@@ -565,8 +566,7 @@ impl NotesApp {
                 None => {
                     let target_title = format!("Notes — {}", target.display());
                     let _ = single::acquire_or_activate(&target, &target_title, false);
-                    self.status = "Another Notes window is already open for that folder".into();
-                    cx.notify();
+                    self.set_status("Another Notes window is already open for that folder", cx);
                     return;
                 }
             }
@@ -774,8 +774,7 @@ impl NotesApp {
         if let Err(err) = settings::set_startup_enabled(enabled) {
             self.fail("Could not update startup", err, cx);
         } else {
-            self.status = SharedString::default();
-            cx.notify();
+            self.clear_status(cx);
         }
     }
 
@@ -808,12 +807,30 @@ impl NotesApp {
         self.workspace = Workspace::Notes;
         self.recorder = None;
         self.filter = filter;
+        self.clear_status(cx);
         self.refresh(cx);
     }
 
-    fn fail(&mut self, what: &str, err: std::io::Error, cx: &mut Context<Self>) {
-        self.status = format!("{what}: {err}").into();
+    fn set_status(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+        self.status = message.into();
+        self.status_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STATUS_TIMEOUT).await;
+            this.update(cx, |this, cx| this.clear_status(cx)).ok();
+        }));
         cx.notify();
+    }
+
+    fn clear_status(&mut self, cx: &mut Context<Self>) {
+        self.status_task = None;
+        if !self.status.is_empty() {
+            self.status = SharedString::default();
+            cx.notify();
+        }
+    }
+
+    fn fail(&mut self, what: &str, err: std::io::Error, cx: &mut Context<Self>) {
+        self.set_status(format!("{what}: {err}"), cx);
     }
 
     fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -833,6 +850,7 @@ impl NotesApp {
             return;
         }
         let Some(i) = self.store.index_of(&path) else { return };
+        self.clear_status(cx);
         self.current = Some(path);
         self.preview = None;
         self.load_current_note(i, window, cx);
@@ -944,7 +962,7 @@ impl NotesApp {
         if self.store.index_of(&path).is_some_and(|i| self.store.notes[i].content == text) {
             self.save_task = None;
             self.dirty = false;
-            self.status = SharedString::default();
+            self.clear_status(cx);
             cx.notify();
             return true;
         }
@@ -969,7 +987,7 @@ impl NotesApp {
         }
         self.save_task = None;
         self.dirty = false;
-        self.status = SharedString::default();
+        self.clear_status(cx);
         self.refresh_after_sync(cx);
         true
     }
@@ -994,7 +1012,7 @@ impl NotesApp {
             Ok(new_path) => {
                 self.current = Some(new_path);
                 self.reconcile_current_note(window, cx, true);
-                self.status = SharedString::default();
+                self.clear_status(cx);
             }
             Err(e) => {
                 self.title.update(cx, |s, cx| s.set_value(old, window, cx));
@@ -1038,7 +1056,7 @@ impl NotesApp {
                     self.dirty = false;
                     self.close_note(window, cx);
                 }
-                self.status = "Moved to the .trash folder".into();
+                self.set_status("Moved to the .trash folder", cx);
             }
             Err(e) => self.fail("Could not delete", e, cx),
         }
@@ -1078,7 +1096,7 @@ impl NotesApp {
                     self.current = Some(new_path);
                     self.reconcile_current_note(window, cx, true);
                 }
-                self.status = format!("Moved to {}", folder_label(&folder)).into();
+                self.set_status(format!("Moved to {}", folder_label(&folder)), cx);
             }
             Ok(_) => {}
             Err(e) => self.fail("Could not move", e, cx),
@@ -1093,7 +1111,7 @@ impl NotesApp {
         match self.store.copy_note(&path, &folder) {
             Ok(copy) => {
                 let name = copy.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                self.status = format!("Copied as \"{name}\" in {}", folder_label(&folder)).into();
+                self.set_status(format!("Copied as \"{name}\" in {}", folder_label(&folder)), cx);
             }
             Err(e) => self.fail("Could not copy", e, cx),
         }
@@ -1177,7 +1195,7 @@ impl NotesApp {
         match self.store.move_folder(&folder, &into) {
             Ok(new) if new != folder => {
                 self.folder_moved(&folder, &new, window, cx);
-                self.status = format!("Moved folder to {}", folder_label(&into)).into();
+                self.set_status(format!("Moved folder to {}", folder_label(&into)), cx);
             }
             Ok(_) => {}
             Err(e) => self.fail("Could not move folder", e, cx),
@@ -1196,7 +1214,7 @@ impl NotesApp {
                 if holds_current {
                     self.close_note(window, cx);
                 }
-                self.status = "Folder moved to the .trash folder".into();
+                self.set_status("Folder moved to the .trash folder", cx);
             }
             Err(e) => self.fail("Could not delete folder", e, cx),
         }
@@ -1247,11 +1265,11 @@ impl NotesApp {
                         plural(skipped)
                     ));
                 }
-                self.status = status.into();
                 self.refresh(cx);
                 if let Some(first) = notes.into_iter().next() {
                     self.open_note(first, window, cx);
                 }
+                self.set_status(status, cx);
             }
             Err(e) => self.fail("Could not import", e, cx),
         }
@@ -1521,7 +1539,7 @@ impl NotesApp {
         let (watcher, changes) = match VaultWatcher::new(&self.store.root, self.store.active_synced_root()) {
             Ok(watch) => watch,
             Err(err) => {
-                self.status = format!("Could not watch the notes folder: {err}").into();
+                self.set_status(format!("Could not watch the notes folder: {err}"), cx);
                 return;
             }
         };
@@ -1654,7 +1672,7 @@ impl NotesApp {
             }
         } else {
             self.close_note(window, cx);
-            self.status = "Note was removed or moved on disk".into();
+            self.set_status("Note was removed or moved on disk", cx);
         }
     }
 
@@ -1663,7 +1681,7 @@ impl NotesApp {
         self.store.sync_from_disk();
         self.dirty = false;
         self.external_conflict = None;
-        self.status = SharedString::default();
+        self.clear_status(cx);
         self.load_or_close_current_note(&path, window, cx, true);
         self.refresh_after_sync(cx);
     }
@@ -1718,12 +1736,12 @@ impl NotesApp {
             Ok(copy) => {
                 self.reload_conflicted_note(window, cx);
                 let name = copy.file_name().unwrap_or_default().to_string_lossy();
-                self.status = if save_locally {
+                let message = if save_locally {
                     format!("Saved local copy as {name}")
                 } else {
                     format!("Saved a copy as {name}")
-                }.into();
-                cx.notify();
+                };
+                self.set_status(message, cx);
             }
             Err(err) => self.fail("Could not save copy", err, cx),
         }
@@ -1744,7 +1762,7 @@ impl NotesApp {
         self.update_checkbox_note(&target.path, window, cx);
         match result {
             Ok(()) => {
-                self.status = SharedString::default();
+                self.clear_status(cx);
                 true
             }
             Err(err) => {
@@ -2068,14 +2086,24 @@ impl NotesApp {
             )
     }
 
-    pub(crate) fn render_status(&self, cx: &App) -> Option<Div> {
+    pub(crate) fn render_status(&self, cx: &mut Context<Self>) -> Option<Div> {
         (!self.status.is_empty()).then(|| {
-            div()
+            h_flex()
+                .items_center()
+                .gap_2()
                 .px_3()
                 .py_1()
                 .text_sm()
                 .text_color(cx.theme().foreground)
-                .child(self.status.clone())
+                .child(div().flex_1().min_w_0().child(self.status.clone()))
+                .child(
+                    Button::new("dismiss-status")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Close)
+                        .tooltip("Dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_status(cx))),
+                )
         })
     }
 
