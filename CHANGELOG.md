@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/WinThiha/gpui-notes/compare/v0.9.0...v0.9.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* auto-dismiss status banner and add dismiss button ([#23](https://github.com/WinThiha/gpui-notes/issues/23)) ([1be71ca](https://github.com/WinThiha/gpui-notes/commit/1be71cad4ae2b579d896725b1563b09679198f41))
+
 ## [0.9.0](https://github.com/WinThiha/gpui-notes/compare/v0.8.0...v0.9.0) (2026-12-06)
 
 
