@@ -10,7 +10,7 @@ mod tray;
 mod updater;
 mod watcher;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -29,7 +29,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use notes::{store, tasks};
+use notes::store;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use edit::Edit;
@@ -37,7 +37,6 @@ use settings::{CloseAction, RelaunchAction, Settings, ThemePreference, TraySetti
 use settings_ui::{SettingsTab, ShortcutRecorder};
 use shortcuts::*;
 use store::{Note, SearchHit, Store, is_revision_conflict};
-use tasks::{NoteTask, SimpleDate, TaskStatus};
 use tray::{TrayCommand, TrayCommands, TrayHandle, WindowController};
 use updater::{CheckOutcome, UpdateInfo};
 use watcher::VaultWatcher;
@@ -73,7 +72,6 @@ const OVERLAY_ROWS: usize = 12;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Workspace {
     Notes,
-    Tasks,
     Settings,
 }
 
@@ -113,111 +111,10 @@ struct DraggedFolder {
 struct DragPreview(SharedString);
 
 #[derive(Clone)]
-struct TaskTarget {
+struct CheckboxTarget {
     path: PathBuf,
     revision: Arc<[u8]>,
     marker: Range<usize>,
-}
-
-impl TaskTarget {
-    fn new(note: &Note, marker: Range<usize>) -> Self {
-        Self {
-            path: note.path.clone(),
-            revision: note.revision.clone(),
-            marker,
-        }
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum TaskView {
-    List(PathBuf),
-    AllOpen,
-    Completed,
-    Dropped,
-}
-
-impl TaskView {
-    fn includes(&self, task: &NoteTask) -> bool {
-        match self {
-            Self::List(_) | Self::AllOpen => task.is_open(),
-            Self::Completed => task.is_done(),
-            Self::Dropped => task.is_dropped(),
-        }
-    }
-
-    fn can_reorder(&self) -> bool {
-        matches!(self, Self::List(_) | Self::AllOpen)
-    }
-
-    fn title(&self) -> &'static str {
-        match self {
-            Self::List(_) => "Task list",
-            Self::AllOpen => "All Open",
-            Self::Completed => "Completed",
-            Self::Dropped => "Dropped",
-        }
-    }
-}
-
-enum TaskEditorReturn {
-    List,
-    Task(TaskSelection),
-}
-
-#[derive(Clone, Copy)]
-enum TaskChange {
-    Status(TaskStatus),
-}
-
-struct TaskSelection {
-    source: String,
-    line: Range<usize>,
-    unique_line: bool,
-}
-
-impl TaskSelection {
-    fn find(&self, note: &Note) -> Option<usize> {
-        let line = &self.source[self.line.clone()];
-        let matches_line = |task: &NoteTask| note.content[task.line.clone()] == *line;
-        let marker_at = |start| {
-            note.tasks
-                .iter()
-                .find(|task| task.line.start == start && matches_line(task))
-                .map(|task| task.marker.start)
-        };
-        let prefix = &self.source[..self.line.end];
-        let suffix = &self.source[self.line.start..];
-        let from_prefix = note.content.strip_prefix(prefix).and_then(|_| marker_at(self.line.start));
-        let from_suffix = note.content
-            .strip_suffix(suffix)
-            .and_then(|before| marker_at(before.len()));
-        match (from_prefix, from_suffix) {
-            (Some(prefix), Some(suffix)) if prefix != suffix => return None,
-            (Some(marker), _) | (_, Some(marker)) => return Some(marker),
-            (None, None) => {}
-        }
-
-        // An edit confined to this line can change its label or checkbox.
-        if let Some(replacement) = note.content
-            .strip_prefix(&self.source[..self.line.start])
-            .and_then(|rest| rest.strip_suffix(&self.source[self.line.end..]))
-        {
-            let line = self.line.start..self.line.start + replacement.len();
-            if let Some(task) = note.tasks.iter().find(|task| task.line == line) {
-                return Some(task.marker.start);
-            }
-        }
-
-        if self.unique_line {
-            let mut matches = note.tasks.iter().filter(|task| matches_line(task));
-            let first = matches.next()?;
-            if matches.next().is_none() {
-                return Some(first.marker.start);
-            }
-        }
-        None
-    }
 }
 
 struct Preview {
@@ -257,7 +154,7 @@ impl Render for DragPreview {
 }
 
 #[derive(Clone, Debug)]
-enum UpdateState {
+pub(crate) enum UpdateState {
     Idle,
     Checking,
     UpToDate,
@@ -277,7 +174,7 @@ pub(crate) struct NotesApp {
     pub(crate) recorder: Option<ShortcutRecorder>,
     pub(crate) recorder_focus: FocusHandle,
 
-    update_state: UpdateState,
+    pub(crate) update_state: UpdateState,
     update_task: Option<Task<()>>,
     filter: Filter,
     folders: Vec<String>,
@@ -303,15 +200,6 @@ pub(crate) struct NotesApp {
     /// Show the rendered Markdown instead of the editor.
     preview: Option<Preview>,
     workspace: Workspace,
-    return_to_tasks: Option<TaskEditorReturn>,
-    task_view: TaskView,
-    confirm_clear_dropped: bool,
-    task_selection: Option<usize>,
-    tasks_focus: FocusHandle,
-    task_input: Entity<InputState>,
-    task_edit_input: Entity<InputState>,
-    task_edit: Option<(TaskTarget, String)>,
-    tasks_scroll: ScrollHandle,
 
     search: Entity<InputState>,
     title: Entity<InputState>,
@@ -348,7 +236,7 @@ impl NotesApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter this list…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter notes…"));
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
         let soft_wrap = settings.editor.soft_wrap;
         let line_numbers = settings.editor.line_numbers;
@@ -361,8 +249,6 @@ impl NotesApp {
         let shortcut_filter = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter shortcuts by action or key…")
         });
-        let task_input = cx.new(|cx| InputState::new(window, cx));
-        let task_edit_input = cx.new(|cx| InputState::new(window, cx));
 
         let editor_sub = cx.subscribe_in(&editor, window, Self::on_editor_event);
         let weak_app = cx.weak_entity();
@@ -396,8 +282,6 @@ impl NotesApp {
                     cx.notify();
                 }
             }),
-            cx.subscribe_in(&task_input, window, Self::on_task_input),
-            cx.subscribe_in(&task_edit_input, window, Self::on_task_edit_input),
             cx.observe_window_activation(window, Self::on_activation),
         ];
         let controller = desktop.controller.clone();
@@ -475,15 +359,6 @@ impl NotesApp {
             zen: false,
             preview: None,
             workspace: Workspace::Notes,
-            return_to_tasks: None,
-            task_view: TaskView::AllOpen,
-            confirm_clear_dropped: false,
-            task_selection: None,
-            tasks_focus: cx.focus_handle(),
-            task_input,
-            task_edit_input,
-            task_edit: None,
-            tasks_scroll: ScrollHandle::new(),
             search,
             title,
             editor,
@@ -572,7 +447,6 @@ impl NotesApp {
         if !self.flush_save(cx) {
             return;
         }
-        self.cancel_task_edit(window, cx);
         self.overlay = Overlay::None;
         self.recorder = None;
         self.zen = false;
@@ -727,15 +601,13 @@ impl NotesApp {
         self.preview = None;
         self.dirty = false;
         self.filter = Filter::All;
-        self.return_to_tasks = None;
-        self.task_selection = None;
         self.editor.update(cx, |s, cx| s.set_value("", window, cx));
         window.set_window_title(&format!("Notes — {}", self.store.root.display()));
         self.start_vault_watcher(window, cx);
         self.refresh_after_sync(cx);
     }
 
-    fn check_for_updates(&mut self, user_initiated: bool, cx: &mut Context<Self>) {
+    pub(crate) fn check_for_updates(&mut self, user_initiated: bool, cx: &mut Context<Self>) {
         if matches!(
             self.update_state,
             UpdateState::Checking | UpdateState::Installing(_)
@@ -775,7 +647,7 @@ impl NotesApp {
         }));
     }
 
-    fn install_update(&mut self, info: UpdateInfo, cx: &mut Context<Self>) {
+    pub(crate) fn install_update(&mut self, info: UpdateInfo, cx: &mut Context<Self>) {
         if matches!(self.update_state, UpdateState::Installing(_)) {
             return;
         }
@@ -933,10 +805,8 @@ impl NotesApp {
     }
 
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
-        self.task_edit = None;
         self.workspace = Workspace::Notes;
         self.recorder = None;
-        self.return_to_tasks = None;
         self.filter = filter;
         self.refresh(cx);
     }
@@ -956,10 +826,8 @@ impl NotesApp {
         if !self.flush_save(cx) {
             return;
         }
-        self.cancel_task_edit(window, cx);
         self.workspace = Workspace::Notes;
         self.recorder = None;
-        self.return_to_tasks = None;
         if self.current.as_ref() == Some(&path) {
             cx.notify();
             return;
@@ -1042,7 +910,6 @@ impl NotesApp {
         self.loaded_revision = None;
         self.external_conflict = None;
         self.save_task = None;
-        self.return_to_tasks = None;
         self.preview = None;
         self.dirty = false;
         self.editor.update(cx, |s, cx| s.set_value("", window, cx));
@@ -1125,10 +992,6 @@ impl NotesApp {
         }
         match self.store.rename(&path, &new) {
             Ok(new_path) => {
-                if self.task_view == TaskView::List(path) {
-                    self.task_view = TaskView::List(new_path.clone());
-                    self.update_task_placeholder(window, cx);
-                }
                 self.current = Some(new_path);
                 self.reconcile_current_note(window, cx, true);
                 self.status = SharedString::default();
@@ -1514,9 +1377,7 @@ impl NotesApp {
             return;
         }
         self.overlay = Overlay::None;
-        if self.workspace == Workspace::Tasks {
-            self.focus_tasks(window, cx);
-        } else if self.workspace == Workspace::Notes && self.current.is_some() {
+        if self.workspace == Workspace::Notes && self.current.is_some() {
             self.focus_editor(window, cx);
         } else if self.workspace == Workspace::Notes {
             self.search.update(cx, |s, cx| s.focus(window, cx));
@@ -1868,550 +1729,32 @@ impl NotesApp {
         }
     }
 
-    // ---- tasks workspace ----
+    // ---- markdown preview checkboxes ----
 
-    fn task_count(&self, view: &TaskView) -> usize {
-        self.store
-            .notes
-            .iter()
-            .flat_map(|note| &note.tasks)
-            .filter(|task| view.includes(task))
-            .count()
-    }
-
-    fn open_task_count(note: &Note) -> usize {
-        note.tasks.iter().filter(|task| task.is_open()).count()
-    }
-
-    fn task_list_age(note: &Note) -> Option<String> {
-        let elapsed = note.modified.elapsed().ok()?;
-        let days = elapsed.as_secs() / 86_400;
-        if elapsed <= Duration::from_secs(14 * 86_400) {
-            return None;
-        }
-        Some(if days >= 30 {
-            format!("{}mo", days / 30)
-        } else {
-            format!("{}w", days / 7)
-        })
-    }
-
-    fn task_rows(&self) -> Vec<(&Note, &NoteTask)> {
-        let mut notes: Vec<_> = self
-            .store
-            .notes
-            .iter()
-            .filter(|note| match &self.task_view {
-                TaskView::List(path) => note.path == *path,
-                _ => !note.tasks.is_empty(),
-            })
-            .collect();
-        notes.sort_by(|a, b| (&a.title, &a.folder, &a.path).cmp(&(&b.title, &b.folder, &b.path)));
-        notes
-            .into_iter()
-            .flat_map(|note| {
-                note.tasks
-                    .iter()
-                    .filter(move |task| self.task_view.includes(task))
-                    .map(move |task| (note, task))
-            })
-            .collect()
-    }
-
-    fn show_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.flush_save(cx) {
-            return;
-        }
-        if let Some(back) = self.return_to_tasks.take() {
-            // The title's blur handler can run after this button's click handler.
-            self.commit_title(window, cx);
-            if let TaskEditorReturn::Task(selection) = back {
-                self.task_selection = self
-                    .current
-                    .as_deref()
-                    .and_then(|path| self.store.index_of(path))
-                    .map(|i| &self.store.notes[i])
-                    .and_then(|note| selection.find(note).map(|marker| (&note.path, marker)))
-                    .and_then(|(path, marker)| {
-                        self.task_rows()
-                            .iter()
-                            .position(|(note, task)| {
-                                &note.path == path && task.marker.start == marker
-                            })
-                    });
-            }
-        } else if self.workspace != Workspace::Tasks {
-            self.open_task_view(TaskView::AllOpen, window, cx);
-            return;
-        }
-        self.recorder = None;
-        self.workspace = Workspace::Tasks;
-        self.zen = false;
-        self.focus_tasks(window, cx);
-        self.reveal_task_selection();
-        cx.notify();
-    }
-
-    fn open_task_view(&mut self, view: TaskView, window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_task_edit(window, cx);
-        if self.workspace != Workspace::Tasks || self.task_view != view {
-            self.task_selection = None;
-            self.tasks_scroll = ScrollHandle::new();
-            self.task_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-        }
-        self.recorder = None;
-        self.workspace = Workspace::Tasks;
-        self.zen = false;
-        self.return_to_tasks = None;
-        self.task_view = view;
-        if !matches!(self.task_view, TaskView::Dropped) {
-            self.confirm_clear_dropped = false;
-        }
-        self.update_task_placeholder(window, cx);
-        self.focus_tasks(window, cx);
-        cx.notify();
-    }
-
-    fn update_task_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let placeholder = match &self.task_view {
-            TaskView::List(path) => self
-                .store
-                .index_of(path)
-                .map(|i| format!("Add a task to {}…", self.store.notes[i].title)),
-            TaskView::AllOpen => Some("Add a task to Inbox…".to_owned()),
-            TaskView::Completed | TaskView::Dropped => None,
-        };
-        if let Some(placeholder) = placeholder {
-            self.task_input
-                .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
-        }
-    }
-
-    fn focus_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.task_rows().len();
-        self.task_selection = self
-            .task_selection
-            .and_then(|i| count.checked_sub(1).map(|last| i.min(last)));
-        self.tasks_focus.focus(window, cx);
-    }
-
-    fn reveal_task_selection(&self) {
-        let Some(index) = self.task_selection else {
-            return;
-        };
-        let rows = self.task_rows();
-        let Some(prefix) = rows.get(..=index) else {
-            return;
-        };
-        let groups = if matches!(self.task_view, TaskView::List(_)) {
-            0
-        } else {
-            1 + prefix
-                .windows(2)
-                .filter(|pair| pair[0].0.path != pair[1].0.path)
-                .count()
-        };
-        self.tasks_scroll.scroll_to_item(index + groups);
-    }
-
-    fn task_swap_partner(
-        &self,
-        rows: &[(&Note, &NoteTask)],
-        index: usize,
-        move_down: bool,
-    ) -> Option<usize> {
-        if !self.task_view.can_reorder() {
-            return None;
-        }
-        let (note, task) = *rows.get(index)?;
-        let list_id = task.list_id?;
-        let mut offset = if move_down {
-            index.checked_add(1)
-        } else {
-            index.checked_sub(1)
-        };
-        while let Some(j) = offset {
-            let (other_note, other_task) = *rows.get(j)?;
-            if other_note.path != note.path {
-                break;
-            }
-            if other_task.list_id == Some(list_id) {
-                return Some(j);
-            }
-            offset = if move_down {
-                j.checked_add(1)
-            } else {
-                j.checked_sub(1)
-            };
-        }
-        None
-    }
-
-    fn on_task_input(
+    fn toggle_checkbox(
         &mut self,
-        input: &Entity<InputState>,
-        event: &InputEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.workspace != Workspace::Tasks || !matches!(event, InputEvent::PressEnter { .. }) {
-            return;
-        }
-        let text = input.read(cx).value().trim().to_owned();
-        if text.is_empty() {
-            return;
-        }
-        let path = match &self.task_view {
-            TaskView::List(path) => path.clone(),
-            TaskView::AllOpen => {
-                let inbox = match self.store.resolve_new_note_rel("Tasks", "Inbox", "md") {
-                    Ok(path) => path,
-                    Err(err) => {
-                        self.fail("Could not open Tasks/Inbox.md", err, cx);
-                        return;
-                    }
-                };
-                if self.store.index_of(&inbox).is_some() {
-                    inbox
-                } else if inbox.exists() {
-                    self.store.reload();
-                    inbox
-                } else {
-                    match self.store.create("Tasks", "Inbox") {
-                        Ok(path) => path,
-                        Err(err) => {
-                            self.fail("Could not create Tasks/Inbox.md", err, cx);
-                            return;
-                        }
-                    }
-                }
-            }
-            TaskView::Completed | TaskView::Dropped => return,
-        };
-        match self.store.append_tasks(&path, &[text]) {
-            Ok(_) => {
-                input.update(cx, |s, cx| s.set_value("", window, cx));
-                self.status = SharedString::default();
-            }
-            Err(err) => self.fail("Could not add task", err, cx),
-        }
-        self.update_task_note(&path, window, cx);
-    }
-
-    fn begin_task_edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.task_rows();
-        let Some(&(note, task)) = rows.get(index) else { return };
-        let target = TaskTarget::new(note, task.marker.clone());
-        let label = self
-            .store
-            .task_edit_label(&target.path, target.marker.clone())
-            .unwrap_or_else(|| task.label.clone());
-        self.task_selection = Some(index);
-        self.task_edit = Some((target, label.clone()));
-        self.task_edit_input.update(cx, |input, cx| {
-            input.set_value(label, window, cx);
-            input.focus(window, cx);
-        });
-        cx.notify();
-    }
-
-    fn cancel_task_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.task_edit.take().is_some() {
-            self.task_edit_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            self.focus_tasks(window, cx);
-            cx.notify();
-        }
-    }
-
-    fn finish_task_edit(
-        &mut self,
-        save: bool,
-        refocus_tasks: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((target, original)) = self.task_edit.take() else { return };
-        let label = self.task_edit_input.read(cx).value().to_owned();
-        let trimmed = label.trim();
-        if save && !trimmed.is_empty() && trimmed != original.trim() {
-            let result = self.store.edit_task_label(
-                &target.path,
-                &target.revision,
-                target.marker.clone(),
-                &label,
-            );
-            match result {
-                Ok(()) => {
-                    self.status = SharedString::default();
-                    self.update_task_note(&target.path, window, cx);
-                }
-                Err(err) => {
-                    self.task_edit = Some((target, original));
-                    self.fail("Could not edit task", err, cx);
-                    return;
-                }
-            }
-        }
-        self.task_edit_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        if refocus_tasks {
-            self.focus_tasks(window, cx);
-        }
-        cx.notify();
-    }
-
-    fn on_task_edit_input(
-        &mut self,
-        _: &Entity<InputState>,
-        event: &InputEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if matches!(event, InputEvent::Blur) {
-            self.finish_task_edit(true, false, window, cx);
-        } else if matches!(event, InputEvent::PressEnter { .. }) {
-            self.finish_task_edit(true, true, window, cx);
-        }
-    }
-
-    fn edit_task_list(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_note(path.clone(), window, cx);
-        if self.workspace == Workspace::Tasks || self.current.as_ref() != Some(&path) {
-            return;
-        }
-        self.preview = None;
-        self.return_to_tasks = Some(TaskEditorReturn::List);
-        self.focus_editor(window, cx);
-    }
-
-    fn on_task_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.task_edit.is_some() {
-            if event.keystroke.key.eq_ignore_ascii_case("escape") {
-                cx.stop_propagation();
-                self.cancel_task_edit(window, cx);
-            }
-            return;
-        }
-        if !self.tasks_focus.is_focused(window)
-            || self.overlay != Overlay::None
-        {
-            return;
-        }
-        let modifiers = event.keystroke.modifiers;
-        if modifiers.control || modifiers.shift || modifiers.platform {
-            return;
-        }
-        let key = event.keystroke.key.as_str();
-        let rows = self.task_rows();
-        if matches!(key, "up" | "down") && !modifiers.alt {
-            let Some(last) = rows.len().checked_sub(1) else {
-                return;
-            };
-            self.task_selection = Some(if key == "up" {
-                self.task_selection
-                    .map_or(last, |i| i.saturating_sub(1).min(last))
-            } else {
-                self.task_selection.map_or(0, |i| (i + 1).min(last))
-            });
-            self.reveal_task_selection();
-            cx.notify();
-        } else {
-            let Some(i) = self.task_selection else { return };
-            let Some(&(note, task)) = rows.get(i) else {
-                return;
-            };
-            let target = TaskTarget::new(note, task.marker.clone());
-            if modifiers.alt {
-                if !matches!(key, "up" | "down") {
-                    return;
-                }
-                if let Some(partner) = self.task_swap_partner(&rows, i, key == "down") {
-                    let marker = rows[partner].1.marker.clone();
-                    self.move_task_row(i, target, marker, window, cx);
-                }
-            } else if key == "enter" {
-                self.open_task(i, target, window, cx);
-            } else if matches!(key, "e" | "f2") {
-                self.begin_task_edit(i, window, cx);
-            } else {
-                let change = match key {
-                    "space" => TaskChange::Status(if task.is_open() {
-                        TaskStatus::Done
-                    } else {
-                        TaskStatus::Open
-                    }),
-                    "x" if self.task_view.can_reorder() => TaskChange::Status(TaskStatus::Dropped),
-                    _ => return,
-                };
-                self.change_task_row(i, target, change, window, cx);
-            }
-        }
-        cx.stop_propagation();
-    }
-
-    fn move_task_row(
-        &mut self,
-        row: usize,
-        target: TaskTarget,
-        partner_marker: Range<usize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let result = self.store.swap_tasks(
-            &target.path,
-            &target.revision,
-            target.marker,
-            partner_marker,
-        );
-        self.update_task_note(&target.path, window, cx);
-        match result {
-            Ok(new_marker_start) => {
-                self.status = SharedString::default();
-                self.task_selection = self
-                    .task_rows()
-                    .iter()
-                    .position(|(note, task)| {
-                        note.path == target.path && task.marker.start == new_marker_start
-                    })
-                    .or(Some(row));
-            }
-            Err(err) => {
-                self.task_selection = Some(row);
-                self.fail("Could not reorder task", err, cx);
-            }
-        }
-        self.focus_tasks(window, cx);
-        self.reveal_task_selection();
-        cx.notify();
-    }
-
-    fn open_task(
-        &mut self,
-        row: usize,
-        target: TaskTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (i, j) = match self
-            .store
-            .resolve_task(&target.path, &target.revision, target.marker)
-        {
-            Ok(index) => index,
-            Err(err) => {
-                self.update_task_note(&target.path, window, cx);
-                self.task_selection = Some(row);
-                self.focus_tasks(window, cx);
-                self.reveal_task_selection();
-                self.fail("Could not open task", err, cx);
-                return;
-            }
-        };
-        let note = &self.store.notes[i];
-        let range = note.tasks[j].line.clone();
-        let selection = TaskSelection {
-            source: note.content.clone(),
-            line: range.clone(),
-            unique_line: !note.tasks.iter().any(|task| {
-                task.line != range && note.content[task.line.clone()] == note.content[range.clone()]
-            }),
-        };
-        self.open_note(target.path.clone(), window, cx);
-        if self.workspace == Workspace::Tasks || self.current.as_ref() != Some(&target.path) {
-            return;
-        }
-        self.preview = None;
-        self.return_to_tasks = Some(TaskEditorReturn::Task(selection));
-        self.task_selection = Some(row);
-        self.status = SharedString::default();
-        self.focus_editor(window, cx);
-        Self::after_layout(window, cx, move |this, window, cx| {
-            if this.current.as_ref() == Some(&target.path)
-                && this.return_to_tasks.is_some()
-                && this.preview.is_none()
-                && !this.dirty
-                && this
-                    .store
-                    .index_of(&target.path)
-                    .is_some_and(|i| this.store.notes[i].revision == target.revision)
-            {
-                this.jump_to(range, window, cx);
-            }
-        });
-    }
-
-    fn change_task_row(
-        &mut self,
-        row: usize,
-        target: TaskTarget,
-        change: TaskChange,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let TaskTarget {
-            path,
-            revision,
-            marker,
-        } = target;
-        let result = match change {
-            TaskChange::Status(status) => {
-                self.store.set_task_status(&path, &revision, marker, status)
-            }
-        };
-        self.update_task_note(&path, window, cx);
-        match result {
-            Ok(()) => self.status = SharedString::default(),
-            Err(err) => self.fail("Could not update task", err, cx),
-        }
-        self.task_selection = Some(row);
-        self.focus_tasks(window, cx);
-        self.reveal_task_selection();
-    }
-
-    fn delete_task_row(
-        &mut self,
-        row: usize,
-        target: TaskTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let TaskTarget { path, revision, marker } = target;
-        let result = self.store.delete_task(&path, &revision, marker);
-        self.update_task_note(&path, window, cx);
-        match result {
-            Ok(()) => self.status = SharedString::default(),
-            Err(err) => self.fail("Could not delete task", err, cx),
-        }
-        self.task_selection = Some(row);
-        self.focus_tasks(window, cx);
-        self.reveal_task_selection();
-    }
-
-    fn toggle_task(
-        &mut self,
-        target: TaskTarget,
+        target: CheckboxTarget,
         checked: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let result = self
             .store
-            .toggle_task(&target.path, &target.revision, target.marker, checked);
-        self.update_task_note(&target.path, window, cx);
+            .toggle_checkbox(&target.path, &target.revision, target.marker, checked);
+        self.update_checkbox_note(&target.path, window, cx);
         match result {
             Ok(()) => {
                 self.status = SharedString::default();
                 true
             }
             Err(err) => {
-                self.fail("Could not update task", err, cx);
+                self.fail("Could not update checkbox", err, cx);
                 false
             }
         }
     }
 
-    fn update_task_note(
+    fn update_checkbox_note(
         &mut self,
         path: &Path,
         window: &mut Window,
@@ -2558,20 +1901,6 @@ impl NotesApp {
             cx,
         );
         rows = rows.child(Self::drop_target(all, String::new(), cx));
-        rows = rows.child(
-            h_flex()
-                .id("tasks")
-                .h(px(32.))
-                .px_3()
-                .gap_2()
-                .cursor_pointer()
-                .when(self.workspace == Workspace::Tasks, |el| el.bg(cx.theme().list_active))
-                .hover(|el| el.bg(cx.theme().list_hover))
-                .child(Icon::new(IconName::Check).small().text_color(muted))
-                .child(div().flex_1().child("Tasks"))
-                .child(div().text_xs().text_color(muted).child(self.task_count(&TaskView::AllOpen).to_string()))
-                .on_click(cx.listener(|this, _, window, cx| this.show_tasks(window, cx))),
-        );
         rows = rows.child(header("FOLDERS"));
         if let Some(name) = self.store.synced_name().filter(|_| !self.synced_available) {
             rows = rows.child(
@@ -2627,39 +1956,20 @@ impl NotesApp {
                         Button::new("new-note")
                             .small()
                             .primary()
+                            .flex_1()
                             .icon(IconName::FilePlus)
+                            .label("New note")
                             .tooltip(self.tooltip("New note", "new_note"))
                             .on_click(cx.listener(|this, _, window, cx| this.new_note(window, cx))),
                     )
                     .child(
                         Button::new("new-folder")
                             .small()
+                            .outline()
                             .icon(IconName::FolderPlus)
                             .tooltip(self.tooltip("New folder", "new_folder"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.show_overlay(Overlay::NewFolder, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("import")
-                            .small()
-                            .icon(IconName::Import)
-                            .tooltip(format!(
-                                "{} — copies them into this folder",
-                                self.tooltip("Import .md / .txt files", "import_files")
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let folder = this.current_folder();
-                                this.import_dialog(folder, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("find")
-                            .small()
-                            .icon(IconName::Search)
-                            .tooltip(self.tooltip("Find a note by title or text", "quick_open"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.show_overlay(Overlay::Switcher, window, cx)
                             })),
                     ),
             )
@@ -2673,40 +1983,11 @@ impl NotesApp {
         let version = format!("v{}", updater::CURRENT_VERSION);
 
         let body: AnyElement = match &self.update_state {
-            UpdateState::Idle => h_flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(div().text_xs().text_color(muted).child(version))
-                .child(
-                    Button::new("check-updates")
-                        .small()
-                        .ghost()
-                        .label("Check updates")
-                        .tooltip("Check GitHub Releases for a newer version")
-                        .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(true, cx))),
-                )
-                .into_any_element(),
-            UpdateState::Checking => h_flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(div().text_xs().text_color(muted).child(version))
-                .child(div().px_2().text_xs().text_color(muted).child("Checking…"))
-                .into_any_element(),
-            UpdateState::UpToDate => h_flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(div().text_xs().text_color(muted).child(version))
-                .child(
-                    Button::new("check-updates")
-                        .small()
-                        .ghost()
-                        .label("Up to date")
-                        .tooltip("Check again")
-                        .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(true, cx))),
-                )
+            UpdateState::Idle | UpdateState::Checking | UpdateState::UpToDate => div()
+                .px_1()
+                .text_xs()
+                .text_color(muted)
+                .child(version)
                 .into_any_element(),
             UpdateState::Available(info) => {
                 let info_for_click = info.clone();
@@ -2796,460 +2077,6 @@ impl NotesApp {
                 .text_color(cx.theme().foreground)
                 .child(self.status.clone())
         })
-    }
-
-    fn task_view_row(
-        &self,
-        id: ElementId,
-        view: TaskView,
-        label: String,
-        count: usize,
-        age: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let theme = cx.theme();
-        let (active, hover, muted) = (theme.list_active, theme.list_hover, theme.muted_foreground);
-        h_flex()
-            .id(id)
-            .w_full()
-            .h(px(30.))
-            .px_2()
-            .gap_2()
-            .rounded_md()
-            .cursor_pointer()
-            .when(self.task_view == view, |el| el.bg(active))
-            .hover(|el| el.bg(hover))
-            .on_click(
-                cx.listener(move |this, _, window, cx| {
-                    this.open_task_view(view.clone(), window, cx)
-                }),
-            )
-            .child(div().flex_1().min_w_0().truncate().child(label))
-            .children(age.map(|age| div().text_xs().text_color(muted).child(age)))
-            .child(div().text_xs().text_color(muted).child(count.to_string()))
-    }
-
-    fn render_tasks(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let (muted, active, hover, border, sidebar, overdue) = (
-            theme.muted_foreground,
-            theme.list_active,
-            theme.list_hover,
-            theme.border,
-            theme.sidebar,
-            theme.danger,
-        );
-        let today = SimpleDate::today();
-        let list_note = match &self.task_view {
-            TaskView::List(path) => self.store.index_of(path).map(|i| &self.store.notes[i]),
-            _ => None,
-        };
-        let title = list_note.map_or(self.task_view.title(), |note| &note.title);
-        let mut rail = v_flex()
-            .id("task-views")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .gap_1()
-            .p_2();
-        for view in [
-            TaskView::AllOpen,
-            TaskView::Completed,
-            TaskView::Dropped,
-        ] {
-            let label = view.title();
-            let count = self.task_count(&view);
-            if count > 0
-                || self.task_view == view
-                || !matches!(view, TaskView::Dropped)
-            {
-                rail = rail.child(self.task_view_row(
-                    label.into(),
-                    view,
-                    label.to_owned(),
-                    count,
-                    None,
-                    cx,
-                ));
-            }
-        }
-        rail = rail.child(
-            div()
-                .px_2()
-                .pt_3()
-                .text_xs()
-                .text_color(muted)
-                .child("NOTES"),
-        );
-        for i in self.store.task_notes() {
-            let note = &self.store.notes[i];
-            let count = Self::open_task_count(note);
-            rail = rail.child(self.task_view_row(
-                ("task-list", i).into(),
-                TaskView::List(note.path.clone()),
-                note.title.clone(),
-                count,
-                (count > 0).then(|| Self::task_list_age(note)).flatten(),
-                cx,
-            ));
-        }
-
-        let rows = self.task_rows();
-        let mut up = vec![None; rows.len()];
-        let mut down = vec![None; rows.len()];
-        if self.task_view.can_reorder() {
-            let mut previous = HashMap::new();
-            for (i, (note, task)) in rows.iter().enumerate() {
-                if let Some(list) = task.list_id
-                    && let Some(j) = previous.insert((&note.path, list), i)
-                {
-                    up[i] = Some(j);
-                    down[j] = Some(i);
-                }
-            }
-        }
-        let mut list = v_flex()
-            .id("task-rows")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.tasks_scroll);
-        let mut group = None;
-        for (i, &(note, task)) in rows.iter().enumerate() {
-            if !matches!(self.task_view, TaskView::List(_)) && group != Some(&note.path) {
-                group = Some(&note.path);
-                let group_label = if note.folder.is_empty() {
-                    note.title.clone()
-                } else {
-                    format!("{} · {}", note.title, note.folder)
-                };
-                list = list.child(
-                    div()
-                        .px_4()
-                        .pt_3()
-                        .pb_1()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(group_label),
-                );
-            }
-            let target = TaskTarget::new(note, task.marker.clone());
-            let open_target = target.clone();
-            let editing = self.task_edit.as_ref().is_some_and(|(edit, _)| {
-                edit.path == target.path
-                    && edit.marker == target.marker
-                    && edit.revision == target.revision
-            });
-            let pill = |label: String, color| {
-                div()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .text_xs()
-                    .text_color(color)
-                    .child(label)
-            };
-            let mut controls = h_flex().gap_1().flex_wrap().flex_shrink_0();
-            if editing {
-                controls = controls
-                    .child(
-                        Button::new("save-task-edit")
-                            .small()
-                            .ghost()
-                            .label("Save")
-                            .tooltip("Save task label (Enter)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.finish_task_edit(true, true, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("cancel-task-edit")
-                            .small()
-                            .ghost()
-                            .label("Cancel")
-                            .tooltip("Cancel editing (Esc)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.cancel_task_edit(window, cx)
-                            })),
-                    );
-            } else {
-                controls = controls
-                    .child(
-                        Button::new("open-task-note")
-                            .small()
-                            .ghost()
-                            .label("Open")
-                            .tooltip("Open note (Enter)")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_task(i, open_target.clone(), window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("edit-task-label")
-                            .small()
-                            .ghost()
-                            .label("Edit")
-                            .tooltip("Edit task label (E or F2)")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.begin_task_edit(i, window, cx)
-                            })),
-                    );
-                for (id, label, shortcut, partner) in [
-                    ("move-up", "↑", "Move task up (Alt+Up)", up[i]),
-                    ("move-down", "↓", "Move task down (Alt+Down)", down[i]),
-                ] {
-                    if let Some(j) = partner {
-                        let target = target.clone();
-                        let marker = rows[j].1.marker.clone();
-                        controls = controls.child(
-                            Button::new(id)
-                                .small()
-                                .ghost()
-                                .label(label)
-                                .tooltip(shortcut)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.move_task_row(i, target.clone(), marker.clone(), window, cx)
-                                })),
-                        );
-                    }
-                }
-                let changes = match &self.task_view {
-                    TaskView::List(_) | TaskView::AllOpen => vec![
-                        (
-                            "Drop",
-                            "Drop task (X)",
-                            TaskChange::Status(TaskStatus::Dropped),
-                        ),
-                        (
-                            "Done",
-                            "Mark done (Space)",
-                            TaskChange::Status(TaskStatus::Done),
-                        ),
-                    ],
-                    TaskView::Completed | TaskView::Dropped => vec![(
-                        "Add back",
-                        "Add back to open tasks (Space)",
-                        TaskChange::Status(TaskStatus::Open),
-                    )],
-                };
-                for (label, tooltip, change) in changes {
-                    let target = target.clone();
-                    controls = controls.child(
-                        Button::new(label)
-                            .small()
-                            .ghost()
-                            .label(label)
-                            .tooltip(tooltip)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.change_task_row(i, target.clone(), change, window, cx)
-                            })),
-                    );
-                }
-                if matches!(self.task_view, TaskView::Dropped) {
-                    let target = target.clone();
-                    controls = controls.child(
-                        Button::new("Delete")
-                            .small()
-                            .ghost()
-                            .label("Delete")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.delete_task_row(i, target.clone(), window, cx)
-                            })),
-                    );
-                }
-            }
-            list = list.child(
-                h_flex()
-                    .id(("task", i))
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .when(self.task_selection == Some(i), |el| el.bg(active))
-                    .hover(|el| el.bg(hover))
-                    .child(
-                        v_flex()
-                            .id("open-task")
-                            .flex_1()
-                            .min_w(px(150.))
-                            .gap_1()
-                            .when(!editing, |el| {
-                                el.cursor_pointer().on_click(cx.listener(
-                                    move |this, event: &ClickEvent, window, cx| {
-                                        if event.click_count() >= 2 {
-                                            this.begin_task_edit(i, window, cx);
-                                        } else {
-                                            this.task_selection = Some(i);
-                                            this.focus_tasks(window, cx);
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                            })
-                            .when(!editing, |el| {
-                                el.child(
-                                    div()
-                                        .when(task.checked, |el| el.text_color(muted))
-                                        .child(task.label.clone()),
-                                )
-                            })
-                            .when(editing, |el| {
-                                el.child(Input::new(&self.task_edit_input).small())
-                            })
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .flex_wrap()
-                                    .children(task.due.map(|date| {
-                                        pill(
-                                            format!("Due {}", date.format()),
-                                            if date < today { overdue } else { muted },
-                                        )
-                                    })),
-                            ),
-                    )
-                    .child(controls),
-            );
-        }
-
-        let mut header = h_flex()
-            .p_3()
-            .gap_2()
-            .child(
-                Button::new("tasks-toggle-sidebar")
-                    .small()
-                    .ghost()
-                    .icon(IconName::PanelLeft)
-                    .selected(self.show_sidebar)
-                    .tooltip("Folders panel (Ctrl+B)")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_sidebar = !this.show_sidebar;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title.to_owned()),
-            );
-        if let Some(note) = list_note {
-            let path = note.path.clone();
-            header = header
-                .children(Self::task_list_age(note).map(|age| {
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(format!("Edited {age} ago"))
-                }))
-                .child(
-                    Button::new("edit-task-list")
-                        .small()
-                        .ghost()
-                        .label("Edit Markdown")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.edit_task_list(path.clone(), window, cx)
-                        })),
-                );
-        }
-        if matches!(self.task_view, TaskView::Dropped) && !rows.is_empty() {
-            if self.confirm_clear_dropped {
-                header = header
-                    .child(Button::new("confirm-clear-dropped").small().ghost().label("Confirm clear")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            match this.store.purge_dropped_tasks() {
-                                Ok(_) => {
-                                    this.status = SharedString::default();
-                                }
-                                Err(err) => this.fail("Could not clear dropped tasks", err, cx),
-                            }
-                            if let Some(path) = this.current.clone() {
-                                this.update_task_note(&path, window, cx);
-                            } else {
-                                this.refresh_after_sync(cx);
-                            }
-                            this.confirm_clear_dropped = false;
-                            cx.notify();
-                        })))
-                    .child(Button::new("cancel-clear-dropped").small().ghost().label("Cancel")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.confirm_clear_dropped = false;
-                            cx.notify();
-                        })));
-            } else {
-                header = header.child(Button::new("clear-dropped").small().ghost().label("Clear dropped")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.confirm_clear_dropped = true;
-                        cx.notify();
-                    })));
-            }
-        }
-
-        h_flex()
-            .id("tasks-pane")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .track_focus(&self.tasks_focus)
-            .on_key_down(cx.listener(Self::on_task_key))
-            .child(
-                v_flex()
-                    .w(px(220.))
-                    .flex_shrink_0()
-                    .h_full()
-                    .bg(sidebar)
-                    .border_r_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .p_2()
-                            .gap_1()
-                            .child(
-                                Button::new("back-to-notes")
-                                    .small()
-                                    .ghost()
-                                    .label("Back to Notes")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cancel_task_edit(window, cx);
-                                        this.workspace = Workspace::Notes;
-                                        if this.current.is_some() && this.preview.is_none() {
-                                            this.focus_editor(window, cx);
-                                        } else {
-                                            this.search.update(cx, |s, cx| s.focus(window, cx));
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(rail),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(header)
-                    .when(matches!(self.task_view, TaskView::List(_) | TaskView::AllOpen), |el| {
-                        el.child(div().px_4().pb_3().child(Input::new(&self.task_input)))
-                    })
-                    .children(self.render_status(cx))
-                    .when(rows.is_empty(), |el| {
-                        let message = match self.task_view {
-                            TaskView::Completed => "No completed tasks yet.",
-                            TaskView::Dropped => "No dropped tasks.",
-                            _ => "No open tasks.",
-                        };
-                        el.child(div().px_4().py_2().text_color(muted).child(message))
-                    })
-                    .child(list),
-            )
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -3346,12 +2173,38 @@ impl NotesApp {
             })
     }
 
-    /// Panel toggles, the note title and its actions.
-    fn render_toolbar(&self, has_note: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let markdown = self.current.as_deref().is_some_and(is_markdown);
+    /// Panel toggles, folder breadcrumb, preview toggle, and Zen mode.
+    fn render_toolbar(&self, note: Option<&Note>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+        let markdown = note.is_some_and(|n| is_markdown(&n.path));
+        let breadcrumb = note.map(|note| {
+            h_flex()
+                .gap_1()
+                .items_center()
+                .min_w_0()
+                .text_xs()
+                .text_color(muted)
+                .child(Icon::new(IconName::Folder).small().text_color(muted))
+                .child(
+                    div().truncate().child(
+                        if note.folder.is_empty() {
+                            "Notes"
+                        } else {
+                            note.folder.as_str()
+                        }
+                        .to_string(),
+                    ),
+                )
+                .when(is_txt(&note.path), |el| el.child(txt_marker(muted)))
+        });
+        let in_preview = self.preview.is_some();
         h_flex()
             .p_2()
             .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(border)
             .child(
                 Button::new("toggle-sidebar")
                     .small()
@@ -3378,79 +2231,18 @@ impl NotesApp {
                         cx.notify();
                     })),
             )
-            .child(div().flex_1().min_w_0().when(has_note, |el| el.child(Input::new(&self.title))))
-            .when(self.return_to_tasks.is_some(), |el| {
-                el.child(
-                    Button::new("back-to-tasks")
-                        .small()
-                        .ghost()
-                        .label("Back to Tasks")
-                        .on_click(cx.listener(|this, _, window, cx| this.show_tasks(window, cx))),
-                )
-            })
-            .when(has_note && self.preview.is_none(), |el| {
-                el.child(
-                    Button::new("make-task")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Check)
-                        .label("Make tasks")
-                        .tooltip("Create a task from each selected line")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.edit_lines(edit::make_task, window, cx);
-                            this.focus_editor(window, cx);
-                        })),
-                )
-            })
-            .when(has_note && markdown, |el| {
+            .children(breadcrumb)
+            .child(div().flex_1().min_w_0())
+            .when(markdown, |el| {
                 el.child(
                     Button::new("preview")
                         .small()
-                        .ghost()
-                        .selected(self.preview.is_some())
-                        .icon(if self.preview.is_some() { IconName::EyeOff } else { IconName::Eye })
+                        .outline()
+                        .label(if in_preview { "Edit" } else { "Preview" })
                         .tooltip(self.tooltip("Markdown preview", "toggle_preview"))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.toggle_preview(window, cx)),
                         ),
-                )
-            })
-            .when(has_note, |el| {
-                el.child(
-                    Button::new("move")
-                        .small()
-                        .ghost()
-                        .icon(IconName::FolderInput)
-                        .tooltip("Move to folder…")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(path) = this.current.clone() {
-                                this.pick_folder(Overlay::MoveTo, path, window, cx)
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("duplicate")
-                        .small()
-                        .ghost()
-                        .icon(IconName::CopyPlus)
-                        .tooltip("Duplicate note")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(path) = this.current.clone() {
-                                this.duplicate_note(path, cx)
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("delete")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Trash)
-                        .tooltip("Delete note (moves it to .trash)")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(path) = this.current.clone() {
-                                this.delete_note(path, window, cx)
-                            }
-                        })),
                 )
             })
             .child(
@@ -3525,7 +2317,7 @@ impl NotesApp {
             .flex_1()
             .min_w_0()
             .h_full()
-            .when(!self.zen, |el| el.child(self.render_toolbar(note.is_some(), cx)))
+            .when(!self.zen, |el| el.child(self.render_toolbar(note, cx)))
             .children(self.render_status(cx))
             .when(conflicted, |el| el.child(self.render_conflict(cx)))
             .when(self.zen, |el| {
@@ -3558,17 +2350,31 @@ impl NotesApp {
                     .child(empty_hint),
             );
         }
-        let info = note.map(|note| {
-            h_flex()
-                .gap_3()
+        let doc_header = (!self.zen).then(|| {
+            let tags = note.filter(|n| !n.tags.is_empty()).map(|n| {
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .text_xs()
+                    .text_color(muted)
+                    .children(n.tags.iter().map(|tag| format!("#{tag}")))
+            });
+            v_flex()
+                .px_4()
+                .pt_4()
+                .pb_2()
+                .gap_1()
                 .child(
-                    h_flex()
-                        .gap_1()
-                        .child(Icon::new(IconName::Folder).small().text_color(muted))
-                        .child(if note.folder.is_empty() { "Notes" } else { note.folder.as_str() }.to_string()),
+                    Input::new(&self.title)
+                        .appearance(false)
+                        .px_0()
+                        .py_0()
+                        .h_auto()
+                        .text_2xl()
+                        .line_height(relative(1.25))
+                        .font_weight(FontWeight::BOLD),
                 )
-                .children(note.tags.iter().map(|tag| format!("#{tag}")))
-                .when(is_txt(&note.path), |el| el.child(txt_marker(muted)))
+                .children(tags)
         });
         let body = if !conflicted && let (Some(note), Some(preview)) = (note, &mut self.preview) {
             if preview.source != note.content {
@@ -3587,7 +2393,9 @@ impl NotesApp {
             div()
                 .flex_1()
                 .min_h_0()
-                .p_4()
+                .px_4()
+                .pb_4()
+                .when(self.zen, |el| el.pt_4())
                 // TextView resets its list during layout if the block count changes.
                 .with_dynamic_prepaint_order(move |_, _| {
                     if list.item_count() != item_count {
@@ -3602,7 +2410,7 @@ impl NotesApp {
                         .selectable(true)
                         .when(current_source, |view| {
                             view.on_task_toggle(move |event, window, cx| {
-                                let target = TaskTarget {
+                                let target = CheckboxTarget {
                                     path: path.clone(),
                                     revision: revision.clone(),
                                     marker: event.marker_range(),
@@ -3612,7 +2420,7 @@ impl NotesApp {
                                         && this.workspace == Workspace::Notes
                                         && this.current.as_ref() == Some(&target.path)
                                     {
-                                        this.toggle_task(target, event.checked(), window, cx);
+                                        this.toggle_checkbox(target, event.checked(), window, cx);
                                     }
                                 })
                                 .ok();
@@ -3652,22 +2460,16 @@ impl NotesApp {
                 }))
                 .flex_1()
                 .min_h_0()
-                .when(!self.zen, |el| el.p_2())
+                .when(!self.zen, |el| el.px_4().pb_3())
                 .child(
                     Editor::new(&self.editor)
                         .h_full()
-                        .bordered(!self.zen)
+                        .bordered(false)
                         .text_size(px(self.settings.editor.font_size as f32)),
                 )
                 .into_any_element()
         };
-        column
-            .when(!self.zen, |el| {
-                el.children(info.map(|info| {
-                    div().px_3().pb_1().text_xs().text_color(muted).child(info)
-                }))
-            })
-            .child(body)
+        column.children(doc_header).child(body)
     }
 
     fn render_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -3758,9 +2560,6 @@ impl Render for NotesApp {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings(window, cx)
             }))
-            .on_action(cx.listener(|this, _: &OpenTasks, window, cx| {
-                this.show_tasks(window, cx)
-            }))
             .on_action(cx.listener(|this, _: &QuickOpen, window, cx| {
                 this.show_overlay(Overlay::Switcher, window, cx)
             }))
@@ -3814,9 +2613,6 @@ impl Render for NotesApp {
                 self.show_list && !self.zen && self.workspace == Workspace::Notes,
                 |el| el.child(self.render_list(cx)),
             )
-            .when(self.workspace == Workspace::Tasks, |el| {
-                el.child(self.render_tasks(cx))
-            })
             .when(self.workspace == Workspace::Settings, |el| {
                 el.child(self.render_settings(cx))
             })

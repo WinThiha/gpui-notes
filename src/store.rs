@@ -9,10 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use markdown::{ParseOptions, mdast::Node, to_mdast};
 use sha2::{Digest, Sha256};
-
-use crate::tasks::{self, NoteTask, SimpleDate, TaskStatus};
 
 pub fn is_private_folder(folder: &str) -> bool {
     folder
@@ -35,7 +32,6 @@ pub struct Note {
     lower: String,
     pub tags: Vec<String>,
     pub modified: SystemTime,
-    pub tasks: Vec<NoteTask>,
     pub revision: Arc<[u8]>,
     pub revision_hash: String,
     /// The file uses Windows line endings; they are kept when saving.
@@ -74,7 +70,6 @@ impl Note {
             lower: String::new(),
             tags: Vec::new(),
             modified,
-            tasks: Vec::new(),
             revision: Arc::from([]),
             revision_hash: String::new(),
             crlf: false,
@@ -89,7 +84,6 @@ impl Note {
         let content = text.replace("\r\n", "\n");
         self.lower = content.to_lowercase();
         self.tags = extract_tags(&content);
-        self.tasks = tasks::index(&content);
         self.content = content;
         self.revision_hash = hash_revision(&raw);
         self.revision = raw.into();
@@ -372,22 +366,6 @@ impl Store {
         self.notes.len()
     }
 
-    pub fn task_notes(&self) -> Vec<usize> {
-        let mut indices: Vec<_> = self
-            .notes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, note)| (!note.tasks.is_empty()).then_some(index))
-            .collect();
-        indices.sort_by(|&a, &b| {
-            let (a, b) = (&self.notes[a], &self.notes[b]);
-            b.modified
-                .cmp(&a.modified)
-                .then_with(|| a.title.cmp(&b.title))
-        });
-        indices
-    }
-
     /// Full-text search. Every whitespace-separated term must appear in the
     /// title or the content. Title matches come first, then newest first.
     /// `folder` and `tag` narrow the result when set.
@@ -450,7 +428,7 @@ impl Store {
         Some(start..end)
     }
 
-    /// Fuzzy match on titles across notes and tasks for the quick switcher, best match first.
+    /// Fuzzy match on note titles for the quick switcher, best match first.
     pub fn fuzzy_titles_all(&self, query: &str) -> Vec<usize> {
         let query = query.trim().to_lowercase();
         let mut scored: Vec<(i32, usize)> = self
@@ -506,51 +484,6 @@ impl Store {
         let dir = self.virtual_path(&clean.join("/"))?;
         self.check_containment(&dir, true)?;
         fs::create_dir_all(dir)
-    }
-
-    pub fn append_tasks(&mut self, path: &Path, lines: &[String]) -> io::Result<usize> {
-        let mut lines = lines
-            .iter()
-            .flat_map(|line| line.lines())
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .peekable();
-        if lines.peek().is_none() {
-            return Ok(0);
-        }
-        let i = self.index_of(path).ok_or_else(stale_task)?;
-        let revision = Arc::clone(&self.notes[i].revision);
-        let newline: &[u8] = if self.notes[i].crlf { b"\r\n" } else { b"\n" };
-        let trailing_newline = revision.is_empty() || revision.ends_with(b"\n");
-        let mut raw = revision.to_vec();
-        let mut marker_offsets = Vec::new();
-        let mut count = 0;
-        for line in lines {
-            if !raw.is_empty() && !raw.ends_with(b"\n") {
-                raw.extend_from_slice(newline);
-            }
-            let prefix_len = String::from_utf8_lossy(&raw).replace("\r\n", "\n").len();
-            marker_offsets.push(prefix_len + 2);
-            raw.extend_from_slice(b"- [ ] ");
-            raw.extend_from_slice(line.as_bytes());
-            count += 1;
-        }
-        if trailing_newline {
-            raw.extend_from_slice(newline);
-        }
-        let candidate = String::from_utf8_lossy(&raw).replace("\r\n", "\n");
-        let indexed = tasks::index(&candidate);
-        if !marker_offsets.iter().all(|&offset| {
-            indexed
-                .iter()
-                .any(|task| task.marker.start == offset && task.status == TaskStatus::Open)
-        }) {
-            return Err(invalid_input(
-                "Could not append task at the end of this note.",
-            ));
-        }
-        self.write_checked(i, path, &revision, raw)?;
-        Ok(count)
     }
 
     /// Write new content for a note to disk and update the index.
@@ -661,60 +594,6 @@ impl Store {
         Ok(path)
     }
 
-    pub fn add_task(
-        &mut self,
-        path: &Path,
-        expected_hash: Option<&str>,
-        label: &str,
-        status: TaskStatus,
-        due: Option<SimpleDate>,
-        heading: Option<&str>,
-    ) -> io::Result<usize> {
-        let i = self.refresh_checked_hash(path, expected_hash)?;
-        let note = &self.notes[i];
-        let label = label.trim();
-        if label.is_empty() || label.contains(['\r', '\n']) {
-            return Err(invalid_input("Expected a nonempty single-line task label."));
-        }
-        let marker = match status {
-            TaskStatus::Open => ' ',
-            TaskStatus::Done => 'x',
-            TaskStatus::Dropped => '-',
-        };
-        let mut line = format!("- [{marker}] {label}");
-        if let Some(date) = due {
-            line.push_str(&format!(" due:{}", date.format()));
-        }
-        let offset = match heading {
-            Some(heading) => heading_end(&note.content, heading)?,
-            None => note.content.len(),
-        };
-        let newline = note.newline();
-        let revision = Arc::clone(&note.revision);
-        let split = original_end_offset(&revision, offset).ok_or_else(stale_task)?;
-        let (before, after) = revision.split_at(split);
-        let mut raw = before.to_vec();
-        let mut marker_offset = offset + 2;
-        if !before.is_empty() && !before.ends_with(b"\n") {
-            raw.extend_from_slice(newline);
-            marker_offset += 1;
-        }
-        raw.extend_from_slice(line.as_bytes());
-        if !after.is_empty() || before.is_empty() || before.ends_with(b"\n") {
-            raw.extend_from_slice(newline);
-        }
-        if !after.is_empty() {
-            raw.extend_from_slice(newline);
-        }
-        raw.extend_from_slice(after);
-        let candidate = String::from_utf8_lossy(&raw).replace("\r\n", "\n");
-        let index = tasks::index(&candidate).iter()
-            .position(|task| task.marker.start == marker_offset && task.status == status)
-            .ok_or_else(|| invalid_input("The task could not be parsed at the insertion point."))?;
-        self.write_checked(i, path, &revision, raw)?;
-        Ok(index)
-    }
-
     fn refresh_checked_hash(&mut self, path: &Path, expected: Option<&str>) -> io::Result<usize> {
         let i = self.refresh_note(path)?;
         if expected.is_some_and(|hash| hash != self.notes[i].revision_hash) {
@@ -750,275 +629,35 @@ impl Store {
         self.index_of(path).ok_or_else(stale_task)
     }
 
-    /// Validate the displayed task against disk before using its source range.
-    pub fn resolve_task(
-        &mut self,
-        path: &Path,
-        revision: &[u8],
-        marker: Range<usize>,
-    ) -> io::Result<(usize, usize)> {
-        let i = self.index_of(path).ok_or_else(stale_task)?;
-        self.check_revision(i, revision)?;
-        let task = self.notes[i]
-            .tasks
-            .iter()
-            .position(|task| task.marker == marker)
-            .ok_or_else(stale_task)?;
-        Ok((i, task))
-    }
-
-    pub fn delete_task(
-        &mut self,
-        path: &Path,
-        revision: &[u8],
-        marker: Range<usize>,
-    ) -> io::Result<()> {
-        let (i, task_idx) = self.resolve_task(path, revision, marker.clone())?;
-        let line = self.notes[i].tasks[task_idx].line.clone();
-        let start = original_offset(revision, line.start).ok_or_else(stale_task)?;
-        let end = original_end_offset(revision, line.end).ok_or_else(stale_task)?;
-        let mut raw = revision.to_vec();
-        remove_line_range(&mut raw, start, end);
-        self.write_checked(i, path, revision, raw)
-    }
-
-    pub fn purge_dropped_tasks(&mut self) -> io::Result<usize> {
-        let mut count = 0;
-        let paths: Vec<_> = self.notes.iter()
-            .filter(|note| note.tasks.iter().any(|task| task.is_dropped()))
-            .map(|note| note.path.clone())
-            .collect();
-        for path in paths {
-            let Some(i) = self.notes.iter().position(|note| note.path == path) else {
-                continue;
-            };
-            let dropped: Vec<_> = self.notes[i]
-                .tasks
-                .iter()
-                .filter(|t| t.is_dropped())
-                .map(|t| t.line.clone())
-                .collect();
-            if dropped.is_empty() {
-                continue;
-            }
-            let revision = self.notes[i].revision.to_vec();
-            let mut raw = revision.clone();
-            for line in dropped.iter().rev() {
-                let start = original_offset(&revision, line.start).ok_or_else(stale_task)?;
-                let end = original_end_offset(&revision, line.end).ok_or_else(stale_task)?;
-                remove_line_range(&mut raw, start, end);
-            }
-            count += dropped.len();
-            self.write_checked(i, &path, &revision, raw)?;
-        }
-        Ok(count)
-    }
-
-    pub fn toggle_task(
+    /// Toggle a Markdown preview checkbox (`[ ]` ↔ `[x]`) directly in the note file.
+    pub fn toggle_checkbox(
         &mut self,
         path: &Path,
         revision: &[u8],
         marker: Range<usize>,
         checked: bool,
     ) -> io::Result<()> {
-        self.set_task_status(
-            path,
-            revision,
-            marker,
-            if checked {
-                TaskStatus::Done
-            } else {
-                TaskStatus::Open
-            },
-        )
-    }
-
-    pub fn set_task_status(
-        &mut self,
-        path: &Path,
-        revision: &[u8],
-        marker: Range<usize>,
-        status: TaskStatus,
-    ) -> io::Result<()> {
-        self.update_task(path, revision, marker, Some(status))
-    }
-
-    pub fn update_task(
-        &mut self,
-        path: &Path,
-        expected_revision: &[u8],
-        marker: Range<usize>,
-        status: Option<TaskStatus>,
-    ) -> io::Result<()> {
-        let revision = expected_revision;
-        let (i, task_idx) = self.resolve_task(path, revision, marker.clone())?;
-        let note = &self.notes[i];
-        let task = &note.tasks[task_idx];
-        let mut raw = revision.to_vec();
-        if let Some(status) = status.filter(|status| *status != task.status) {
-            let open = original_offset(revision, marker.start).ok_or_else(stale_task)?;
-            let close = original_offset(revision, marker.end - 1).ok_or_else(stale_task)?;
-            if revision[open] != b'[' || revision[close] != b']' {
-                return Err(stale_task());
-            }
-            let mark = match status {
-                TaskStatus::Open => b' ',
-                TaskStatus::Done => b'x',
-                TaskStatus::Dropped => b'-',
-            };
-            raw.splice(open + 1..close, [mark]);
+        if marker.end.saturating_sub(marker.start) < 3 {
+            return Err(stale_task());
         }
+        let i = self.index_of(path).ok_or_else(stale_task)?;
+        self.check_revision(i, revision)?;
+        let open = original_offset(revision, marker.start).ok_or_else(stale_task)?;
+        let close = original_offset(revision, marker.end - 1).ok_or_else(stale_task)?;
+        if close <= open + 1
+            || revision.get(open) != Some(&b'[')
+            || revision.get(close) != Some(&b']')
+            || !matches!(&revision[open + 1..close], b" " | b"\t" | b"x" | b"X")
+        {
+            return Err(stale_task());
+        }
+        let mark = if checked { b'x' } else { b' ' };
+        let mut raw = revision.to_vec();
+        raw.splice(open + 1..close, [mark]);
         if raw == revision {
             return Ok(());
         }
         self.write_checked(i, path, revision, raw)
-    }
-
-    pub fn edit_task_label(
-        &mut self,
-        path: &Path,
-        expected_revision: &[u8],
-        marker: Range<usize>,
-        new_label: &str,
-    ) -> io::Result<()> {
-        let (i, task_idx) = self.resolve_task(path, expected_revision, marker)?;
-        if new_label.trim().is_empty() {
-            return Err(invalid_input("Task label cannot be empty."));
-        }
-        if new_label.contains(['\r', '\n']) {
-            return Err(invalid_input("Task label must be a single line."));
-        }
-        let text = std::str::from_utf8(expected_revision).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "Task note is not valid UTF-8.")
-        })?;
-        let raw_marker = tasks::index(text)
-            .get(task_idx)
-            .map(|task| task.marker.clone())
-            .ok_or_else(stale_task)?;
-        let updated = tasks::set_task_label(text, raw_marker, new_label).ok_or_else(stale_task)?;
-        if updated.as_bytes() == expected_revision {
-            return Ok(());
-        }
-        self.write_checked(i, path, expected_revision, updated.into_bytes())
-    }
-
-    pub fn task_edit_label(&self, path: &Path, marker: Range<usize>) -> Option<String> {
-        let note = self.notes.get(self.index_of(path)?)?;
-        tasks::editable_task_label(&note.content, marker)
-    }
-
-    /// Swap two task items in the same checklist section, preserving surrounding
-    /// text and line endings. Returns the moved task's new marker start offset.
-    pub fn swap_tasks(
-        &mut self,
-        path: &Path,
-        revision: &[u8],
-        from_marker: Range<usize>,
-        to_marker: Range<usize>,
-    ) -> io::Result<usize> {
-        let (i, from_idx) = self.resolve_task(path, revision, from_marker.clone())?;
-        let to_idx = self.notes[i]
-            .tasks
-            .iter()
-            .position(|task| task.marker == to_marker)
-            .ok_or_else(stale_task)?;
-        if from_idx == to_idx {
-            return Ok(from_marker.start);
-        }
-        let from_task = &self.notes[i].tasks[from_idx];
-        let to_task = &self.notes[i].tasks[to_idx];
-        if from_task.list_id.is_none()
-            || from_task.list_id != to_task.list_id
-            || from_task.blockquote_depth != to_task.blockquote_depth
-        {
-            return Err(stale_task());
-        }
-        let blockquote_depth = from_task.blockquote_depth;
-        let (first, first_marker_end, second, second_marker_end, moving_down) =
-            if from_task.item.start < to_task.item.start {
-                (
-                    from_task.item.clone(),
-                    from_task.marker_end,
-                    to_task.item.clone(),
-                    to_task.marker_end,
-                    true,
-                )
-            } else {
-                (
-                    to_task.item.clone(),
-                    to_task.marker_end,
-                    from_task.item.clone(),
-                    from_task.marker_end,
-                    false,
-                )
-            };
-        if first.start >= first.end || second.start >= second.end || first.end > second.start {
-            return Err(stale_task());
-        }
-
-        let raw_a_start = original_offset(revision, first.start).ok_or_else(stale_task)?;
-        let raw_a_marker_end =
-            original_end_offset(revision, first_marker_end).ok_or_else(stale_task)?;
-        let raw_a_end = original_end_offset(revision, first.end).ok_or_else(stale_task)?;
-        let raw_b_start = original_offset(revision, second.start).ok_or_else(stale_task)?;
-        let raw_b_marker_end =
-            original_end_offset(revision, second_marker_end).ok_or_else(stale_task)?;
-        let raw_b_end = original_end_offset(revision, second.end).ok_or_else(stale_task)?;
-        if raw_a_start >= raw_a_marker_end
-            || raw_a_marker_end >= raw_a_end
-            || raw_b_start >= raw_b_marker_end
-            || raw_b_marker_end >= raw_b_end
-            || raw_a_end > raw_b_start
-            || raw_b_end > revision.len()
-        {
-            return Err(stale_task());
-        }
-
-        let slot_a = split_slot(revision, raw_a_start, raw_a_marker_end, raw_a_end);
-        let slot_b = split_slot(revision, raw_b_start, raw_b_marker_end, raw_b_end);
-        let new_slot1 = build_swapped_slot(&slot_a, &slot_b, blockquote_depth);
-        let new_slot2 = build_swapped_slot(&slot_b, &slot_a, blockquote_depth);
-
-        let new_slot1_norm_len = String::from_utf8_lossy(&new_slot1)
-            .replace("\r\n", "\n")
-            .len();
-        let slot2_start = first.start + new_slot1_norm_len + (second.start - first.end);
-        let moved_slot_start = if moving_down { slot2_start } else { first.start };
-
-        let mut raw = Vec::with_capacity(revision.len());
-        raw.extend_from_slice(&revision[..raw_a_start]);
-        raw.extend_from_slice(&new_slot1);
-        raw.extend_from_slice(&revision[raw_a_end..raw_b_start]);
-        raw.extend_from_slice(&new_slot2);
-        raw.extend_from_slice(&revision[raw_b_end..]);
-
-        let candidate = String::from_utf8_lossy(&raw).replace("\r\n", "\n");
-        let parsed = tasks::index(&candidate);
-        let slot1_task = parsed.iter().find(|task| task.item.start == first.start);
-        let slot2_task = parsed.iter().find(|task| task.item.start == slot2_start);
-        let preserved = parsed.len() == self.notes[i].tasks.len()
-            && matches!(
-                (slot1_task, slot2_task),
-                (Some(a), Some(b)) if a.list_id.is_some() && a.list_id == b.list_id
-            );
-        if !preserved {
-            return Err(io::Error::other(
-                "Could not reorder these tasks without changing the note's Markdown structure.",
-            ));
-        }
-
-        self.write_checked(i, path, revision, raw)?;
-        let new_marker_start = self
-            .index_of(path)
-            .and_then(|idx| {
-                self.notes[idx]
-                    .tasks
-                    .iter()
-                    .find(|task| task.item.start == moved_slot_start)
-                    .map(|task| task.marker.start)
-            })
-            .unwrap_or(moved_slot_start);
-        Ok(new_marker_start)
     }
 
     fn lock_writes(&self) -> io::Result<fs::File> {
@@ -1365,37 +1004,6 @@ fn encode_content(content: &str, crlf: bool) -> Vec<u8> {
     }
 }
 
-fn heading_end(content: &str, title: &str) -> io::Result<usize> {
-    let root = to_mdast(content, &ParseOptions::gfm()).map_err(|err| io::Error::other(err.to_string()))?;
-    let mut headings = root.children().into_iter().flatten().filter_map(|node| {
-        let Node::Heading(heading) = node else { return None };
-        Some((node.to_string(), heading.depth, heading.position.as_ref()?.start.offset))
-    });
-    let (_, depth, _) = headings.by_ref().find(|(name, _, _)| name == title)
-        .ok_or_else(|| invalid_input("The Markdown heading was not found."))?;
-    Ok(headings.find(|(_, next, _)| *next <= depth)
-        .map_or(content.len(), |(_, _, offset)| {
-            content[..offset].rfind('\n').map_or(0, |newline| newline + 1)
-        }))
-}
-
-fn remove_line_range(raw: &mut Vec<u8>, mut start: usize, mut end: usize) {
-    if end < raw.len() {
-        if raw[end] == b'\r' {
-            end += 1;
-        }
-        if end < raw.len() && raw[end] == b'\n' {
-            end += 1;
-        }
-    } else if start > 0 && raw[start - 1] == b'\n' {
-        start -= 1;
-        if start > 0 && raw[start - 1] == b'\r' {
-            start -= 1;
-        }
-    }
-    raw.drain(start..end);
-}
-
 // Translate an editor offset through CRLF normalization and lossy UTF-8 decoding.
 fn original_offset(raw: &[u8], mut offset: usize) -> Option<usize> {
     let mut start = 0;
@@ -1437,170 +1045,6 @@ fn original_end_offset(raw: &[u8], mut offset: usize) -> Option<usize> {
         }
     }
     (offset == 0).then_some(start)
-}
-
-fn line_start_before(bytes: &[u8], offset: usize) -> usize {
-    bytes[..offset]
-        .iter()
-        .rposition(|&b| matches!(b, b'\r' | b'\n'))
-        .map_or(0, |pos| pos + 1)
-}
-
-fn visual_col_from(mut col: usize, bytes: &[u8]) -> usize {
-    for &b in bytes {
-        if b == b'\t' {
-            col += 4 - (col % 4);
-        } else {
-            col += 1;
-        }
-    }
-    col
-}
-
-struct SlotParts<'a> {
-    bq_col: usize,
-    marker: &'a [u8],
-    post_ws: &'a [u8],
-    content: &'a [u8],
-    blank_first_line: bool,
-}
-
-fn split_slot<'a>(
-    revision: &'a [u8],
-    raw_start: usize,
-    raw_marker_end: usize,
-    raw_end: usize,
-) -> SlotParts<'a> {
-    let line_start = line_start_before(revision, raw_start);
-    let bq_col = visual_col_from(0, &revision[line_start..raw_start]);
-    let marker = &revision[raw_start..raw_marker_end];
-    let after_marker = &revision[raw_marker_end..raw_end];
-    let ws_len = after_marker
-        .iter()
-        .take_while(|&&b| matches!(b, b' ' | b'\t'))
-        .count();
-    let post_ws = &after_marker[..ws_len];
-    let content = &after_marker[ws_len..];
-    let blank_first_line = content.first().is_none_or(|b| matches!(b, b'\r' | b'\n'));
-    SlotParts {
-        bq_col,
-        marker,
-        post_ws,
-        content,
-        blank_first_line,
-    }
-}
-
-// Place `src`'s content into `dst`'s slot while keeping `dst`'s marker and
-// CommonMark §5.2 content column intact, adjusting continuation indentation
-// for any column difference between the two slots.
-fn build_swapped_slot(
-    dst: &SlotParts<'_>,
-    src: &SlotParts<'_>,
-    blockquote_depth: usize,
-) -> Vec<u8> {
-    let src_marker_end = visual_col_from(src.bq_col, src.marker);
-    let old_content_col = if src.blank_first_line {
-        src_marker_end + 1
-    } else {
-        visual_col_from(src_marker_end, src.post_ws)
-    };
-    let dst_marker_end = visual_col_from(dst.bq_col, dst.marker);
-    let (new_post_ws, new_content_col): (&[u8], usize) = if src.blank_first_line {
-        (b"", dst_marker_end + 1)
-    } else if dst.blank_first_line {
-        (b" ", dst_marker_end + 1)
-    } else {
-        (dst.post_ws, visual_col_from(dst_marker_end, dst.post_ws))
-    };
-
-    let old_inner = old_content_col.saturating_sub(src.bq_col) as isize;
-    let new_inner = new_content_col.saturating_sub(dst.bq_col) as isize;
-    let delta = new_inner - old_inner;
-
-    let mut slot = Vec::with_capacity(dst.marker.len() + new_post_ws.len() + src.content.len());
-    slot.extend_from_slice(dst.marker);
-    slot.extend_from_slice(new_post_ws);
-    slot.extend_from_slice(&adjust_continuation_indent(
-        src.content,
-        delta,
-        blockquote_depth,
-    ));
-    slot
-}
-
-fn first_line_end(bytes: &[u8]) -> Option<usize> {
-    let pos = bytes.iter().position(|&b| matches!(b, b'\r' | b'\n'))?;
-    if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
-        Some(pos + 2)
-    } else {
-        Some(pos + 1)
-    }
-}
-
-// Adjust continuation-line indentation when a list item moves to a slot with a
-// different CommonMark content column (measuring tabs from physical column 0).
-fn adjust_continuation_indent(content: &[u8], delta: isize, blockquote_depth: usize) -> Vec<u8> {
-    if delta == 0 {
-        return content.to_vec();
-    }
-    let Some(first_end) = first_line_end(content) else {
-        return content.to_vec();
-    };
-    let mut out = Vec::with_capacity(content.len());
-    out.extend_from_slice(&content[..first_end]);
-    let mut rest = &content[first_end..];
-    while !rest.is_empty() {
-        let line_end = first_line_end(rest).unwrap_or(rest.len());
-        let line = &rest[..line_end];
-        rest = &rest[line_end..];
-        let mut bq_end = 0;
-        let mut seen = 0;
-        for (idx, &b) in line.iter().enumerate() {
-            if seen == blockquote_depth {
-                break;
-            }
-            match b {
-                b' ' | b'\t' => {}
-                b'>' => {
-                    seen += 1;
-                    bq_end = idx + 1;
-                }
-                _ => break,
-            }
-        }
-        if seen > 0 && line.get(bq_end) == Some(&b' ') {
-            bq_end += 1;
-        }
-        out.extend_from_slice(&line[..bq_end]);
-        let tail = &line[bq_end..];
-        if tail
-            .iter()
-            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        {
-            out.extend_from_slice(tail);
-            continue;
-        }
-        let ws_len = tail
-            .iter()
-            .take_while(|&&b| matches!(b, b' ' | b'\t'))
-            .count();
-        let ws = &tail[..ws_len];
-        if ws.contains(&b'\t') {
-            let bq_col = visual_col_from(0, &line[..bq_end]);
-            let cols = visual_col_from(bq_col, ws).saturating_sub(bq_col);
-            let new_cols = (cols as isize + delta).max(0) as usize;
-            out.resize(out.len() + new_cols, b' ');
-            out.extend_from_slice(&tail[ws_len..]);
-        } else if delta > 0 {
-            out.resize(out.len() + delta as usize, b' ');
-            out.extend_from_slice(tail);
-        } else {
-            let drop = ws_len.min((-delta) as usize);
-            out.extend_from_slice(&tail[drop..]);
-        }
-    }
-    out
 }
 
 fn stage_write(path: &Path, bytes: &[u8]) -> io::Result<tempfile::TempPath> {
@@ -2185,28 +1629,6 @@ mod tests {
     }
 
     #[test]
-    fn adds_tasks_to_sections_and_eof_and_rejects_stale_hashes() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut store = Store::open(dir.path().to_path_buf())?;
-        let initial = "Work\r\n====\r\n\r\n- [ ] First\r\n\r\nOverview\r\n\r\n  Next\r\n  ====\r\n\r\n- [ ] Second";
-        let path = store.create_with_content("", "Note", "md", initial)?;
-        let hash = hash_revision(initial.as_bytes());
-        let due = SimpleDate::parse("2026-12-10");
-        let index = store.add_task(&path, Some(&hash), "Added", TaskStatus::Dropped, due, Some("Work"))?;
-        assert_eq!(index, 1);
-        let note = &store.notes[store.index_of(&path).unwrap()];
-        assert_eq!(note.tasks[index].due, due);
-        assert_eq!(note.tasks[index].status, TaskStatus::Dropped);
-        assert!(is_revision_conflict(&store.add_task(&path, Some(&hash), "Stale", TaskStatus::Open, None, None).unwrap_err()));
-        assert_eq!(store.add_task(&path, None, "Last", TaskStatus::Done, None, None)?, 3);
-        assert_eq!(
-            fs::read(&path)?,
-            b"Work\r\n====\r\n\r\n- [ ] First\r\n\r\nOverview\r\n\r\n- [-] Added due:2026-12-10\r\n\r\n  Next\r\n  ====\r\n\r\n- [ ] Second\r\n- [x] Last"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn sync_detects_disk_additions_byte_changes_and_removals() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path().to_path_buf())?;
@@ -2246,7 +1668,7 @@ mod tests {
     }
 
     #[test]
-    fn includes_all_folders_and_lists_notes_with_tasks() -> io::Result<()> {
+    fn includes_all_folders_and_searches_notes() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path().to_owned())?;
         let note = store.create("TasksArchive", "Regular")?;
@@ -2268,142 +1690,70 @@ mod tests {
             store.fuzzy_titles_all("proj"),
             [store.index_of(&task_list).unwrap()]
         );
-        let mut with_tasks = store.task_notes();
-        with_tasks.sort();
-        let mut expected = vec![
-            store.index_of(&note).unwrap(),
-            store.index_of(&task_list).unwrap(),
-        ];
-        expected.sort();
-        assert_eq!(with_tasks, expected);
         Ok(())
     }
 
     #[test]
-    fn appends_tasks_with_existing_line_endings() -> io::Result<()> {
+    fn toggles_checkboxes_with_lf_crlf_and_rejects_stale_revision() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
-        let mut store = Store::open(dir.path().to_owned())?;
-        let note = store.create("", "Checklist")?;
-        let lines = [" first ".into(), " ".into(), "second".into()];
-        assert_eq!(store.append_tasks(&note, &lines)?, 2);
-        assert_eq!(fs::read(&note)?, b"- [ ] first\n- [ ] second\n");
-        for (before, after) in [
-            (
-                "Header\r\n\r\n- [ ] existing\r\n",
-                "Header\r\n\r\n- [ ] existing\r\n- [ ] first\r\n- [ ] second\r\n",
-            ),
-            (
-                "Header\r\n\r\n- [ ] existing",
-                "Header\r\n\r\n- [ ] existing\r\n- [ ] first\r\n- [ ] second",
-            ),
-        ] {
-            fs::write(&note, before)?;
-            store.reload();
-            assert_eq!(store.append_tasks(&note, &lines)?, 2);
-            assert_eq!(fs::read(&note)?, after.as_bytes());
-            assert_eq!(store.notes[store.index_of(&note).unwrap()].tasks.len(), 3);
-        }
-        let lone_cr = "- [ ] existing\r";
-        fs::write(&note, lone_cr)?;
-        store.reload();
-        assert_eq!(store.append_tasks(&note, &["next".into()])?, 1);
-        assert_eq!(fs::read(&note)?, b"- [ ] existing\r\n- [ ] next");
-        assert_eq!(store.notes[store.index_of(&note).unwrap()].tasks.len(), 2);
-        let fenced = "- [ ] existing\n\n```rust\nfn main() {}\n";
-        fs::write(&note, fenced)?;
-        store.reload();
-        assert!(store.append_tasks(&note, &["inside fence".into()]).is_err());
-        assert_eq!(fs::read_to_string(&note)?, fenced);
-        assert_eq!(store.notes[store.index_of(&note).unwrap()].tasks.len(), 1);
-        Ok(())
-    }
+        // CRLF note
+        let crlf_path = dir.path().join("Crlf.md");
+        fs::write(&crlf_path, "Header\r\n\r\n- [ ] Café\r\n- [X] Done\r\n")?;
+        // LF note
+        let lf_path = dir.path().join("Lf.md");
+        fs::write(&lf_path, "Title\n- [ ] Item\n- [\t] Tabbed\n")?;
 
-    #[test]
-    fn updates_status_without_changing_other_bytes() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("Checklist.md");
-        fs::write(&path, "Header\r\n\r\n- [ ] Café due:2027-01-01\r\n")?;
         let mut store = Store::open(dir.path().to_owned())?;
-        let target = |store: &Store| {
-            let note = &store.notes[store.index_of(&path).unwrap()];
-            (Arc::clone(&note.revision), note.tasks[0].marker.clone())
-        };
-        let (stale, stale_marker) = target(&store);
-        for (status, marker_text) in [
-            (TaskStatus::Done, "[x]"),
-            (TaskStatus::Dropped, "[-]"),
-            (TaskStatus::Open, "[ ]"),
-        ] {
-            let (revision, marker) = target(&store);
-            store.set_task_status(&path, &revision, marker, status)?;
-            assert_eq!(store.notes[0].tasks[0].status, status);
-            assert_eq!(
-                fs::read_to_string(&path)?,
-                format!("Header\r\n\r\n- {marker_text} Café due:2027-01-01\r\n")
-            );
-            if status == TaskStatus::Done {
-                assert!(
-                    store
-                        .set_task_status(&path, &stale, stale_marker.clone(), TaskStatus::Done)
-                        .is_err()
-                );
-            }
-        }
-        Ok(())
-    }
 
-    #[test]
-    fn edits_task_labels_preserving_checkbox_metadata_indentation_and_crlf() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("Checklist.md");
-        fs::write(
-            &path,
-            "  - [ ] First due:2027-01-01\r\n  - [x] Second due:2027-01-02\r\n  - [-] Third due:2027-01-03\r\n",
-        )?;
-        let mut store = Store::open(dir.path().to_owned())?;
-        let stale = Arc::clone(&store.notes[store.index_of(&path).unwrap()].revision);
-        for (index, expected) in [
-            "  - [ ] Updated due:2027-01-01\r\n",
-            "  - [x] Updated due:2027-01-02\r\n",
-            "  - [-] Updated due:2027-01-03\r\n",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let note_index = store.index_of(&path).unwrap();
-            let revision = Arc::clone(&store.notes[note_index].revision);
-            let marker = store.notes[note_index].tasks[index].marker.clone();
-            assert_eq!(
-                fs::read(&path)?,
-                revision.as_ref(),
-                "revision before task {index}"
-            );
-            assert!(
-                store.resolve_task(&path, &revision, marker.clone()).is_ok(),
-                "resolve task {index}"
-            );
-            store
-                .edit_task_label(&path, &revision, marker, " Updated ")
-                .unwrap_or_else(|err| panic!("editing task {index}: {err}"));
-            assert!(String::from_utf8_lossy(&fs::read(&path)?).contains(expected));
-        }
-        let note_index = store.index_of(&path).unwrap();
-        let marker = store.notes[note_index].tasks[0].marker.clone();
-        assert!(
-            store
-                .edit_task_label(&path, &stale, marker.clone(), "Stale")
-                .is_err()
-        );
-        let revision = Arc::clone(&store.notes[note_index].revision);
-        assert!(
-            store
-                .edit_task_label(&path, &revision, marker, " \t ")
-                .is_err()
-        );
+        // Toggle CRLF unchecked -> checked
+        let crlf_note = &store.notes[store.index_of(&crlf_path).unwrap()];
+        let stale_rev = Arc::clone(&crlf_note.revision);
+        let first_start = crlf_note.content.find("[ ]").unwrap();
+        let first_marker = first_start..first_start + 3;
+        store.toggle_checkbox(&crlf_path, &stale_rev, first_marker.clone(), true)?;
         assert_eq!(
-            fs::read(&path)?,
-            b"  - [ ] Updated due:2027-01-01\r\n  - [x] Updated due:2027-01-02\r\n  - [-] Updated due:2027-01-03\r\n"
+            fs::read(&crlf_path)?,
+            b"Header\r\n\r\n- [x] Caf\xc3\xa9\r\n- [X] Done\r\n"
         );
+
+        // Stale revision must be rejected.
+        let err = store
+            .toggle_checkbox(&crlf_path, &stale_rev, first_marker.clone(), false)
+            .unwrap_err();
+        assert!(is_revision_conflict(&err));
+
+        // Toggle uppercase [X] -> [ ]
+        let crlf_note = &store.notes[store.index_of(&crlf_path).unwrap()];
+        let rev2 = Arc::clone(&crlf_note.revision);
+        let second_start = crlf_note.content.find("[X]").unwrap();
+        store.toggle_checkbox(&crlf_path, &rev2, second_start..second_start + 3, false)?;
+        assert_eq!(
+            fs::read(&crlf_path)?,
+            b"Header\r\n\r\n- [x] Caf\xc3\xa9\r\n- [ ] Done\r\n"
+        );
+
+        // Invalid marker range must be rejected.
+        let crlf_note = &store.notes[store.index_of(&crlf_path).unwrap()];
+        let rev3 = Arc::clone(&crlf_note.revision);
+        assert!(store.toggle_checkbox(&crlf_path, &rev3, 0..3, true).is_err());
+
+        // Toggle LF unchecked -> checked -> unchecked
+        let lf_note = &store.notes[store.index_of(&lf_path).unwrap()];
+        let lf_rev = Arc::clone(&lf_note.revision);
+        let lf_start = lf_note.content.find("[ ]").unwrap();
+        store.toggle_checkbox(&lf_path, &lf_rev, lf_start..lf_start + 3, true)?;
+        assert_eq!(fs::read(&lf_path)?, b"Title\n- [x] Item\n- [\t] Tabbed\n");
+
+        let lf_rev2 = Arc::clone(&store.notes[store.index_of(&lf_path).unwrap()].revision);
+        store.toggle_checkbox(&lf_path, &lf_rev2, lf_start..lf_start + 3, false)?;
+        assert_eq!(fs::read(&lf_path)?, b"Title\n- [ ] Item\n- [\t] Tabbed\n");
+
+        // Toggle GFM tab checkbox [\t] -> [x]
+        let lf_note = &store.notes[store.index_of(&lf_path).unwrap()];
+        let lf_rev3 = Arc::clone(&lf_note.revision);
+        let tab_start = lf_note.content.find("[\t]").unwrap();
+        store.toggle_checkbox(&lf_path, &lf_rev3, tab_start..tab_start + 3, true)?;
+        assert_eq!(fs::read(&lf_path)?, b"Title\n- [ ] Item\n- [x] Tabbed\n");
         Ok(())
     }
 
@@ -2454,55 +1804,6 @@ mod tests {
 
         let _ = fs::remove_dir(&inner_link);
         let _ = fs::remove_dir(&linked_root);
-        Ok(())
-    }
-
-    #[test]
-    fn delete_task_removes_single_line_and_rejects_stale_revision() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("Tasks.md");
-        fs::write(&path, "- [-] First\r\n- [ ] Keep\r\n- [-] Middle\r\n- [-] Last")?;
-
-        let mut store = Store::open(dir.path().to_path_buf())?;
-        let rev0 = store.notes[0].revision.to_vec();
-        let middle_marker = store.notes[0].tasks[2].marker.clone();
-        store.delete_task(&path, &rev0, middle_marker.clone())?;
-        assert_eq!(
-            fs::read_to_string(&path)?,
-            "- [-] First\r\n- [ ] Keep\r\n- [-] Last"
-        );
-
-        // Stale revision must fail.
-        assert!(store.delete_task(&path, &rev0, middle_marker).is_err());
-
-        // Delete first line.
-        let rev1 = store.notes[0].revision.to_vec();
-        let first_marker = store.notes[0].tasks[0].marker.clone();
-        store.delete_task(&path, &rev1, first_marker)?;
-        assert_eq!(fs::read_to_string(&path)?, "- [ ] Keep\r\n- [-] Last");
-
-        // Delete last line without trailing newline.
-        let rev2 = store.notes[0].revision.to_vec();
-        let last_marker = store.notes[0].tasks[1].marker.clone();
-        store.delete_task(&path, &rev2, last_marker)?;
-        assert_eq!(fs::read_to_string(&path)?, "- [ ] Keep");
-        Ok(())
-    }
-
-    #[test]
-    fn purge_dropped_tasks_removes_only_dropped_lines_across_notes() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let a = dir.path().join("A.md");
-        let b = dir.path().join("B.md");
-        fs::write(&a, "- [ ] Open A\n- [-] Drop A1\n- [x] Done A\n- [-] Drop A2")?;
-        fs::write(&b, "- [-] Drop B1\r\n- [ ] Open B\r\n")?;
-
-        let mut store = Store::open(dir.path().to_path_buf())?;
-        let removed = store.purge_dropped_tasks()?;
-        assert_eq!(removed, 3);
-        assert_eq!(fs::read_to_string(&a)?, "- [ ] Open A\n- [x] Done A");
-        assert_eq!(fs::read_to_string(&b)?, "- [ ] Open B\r\n");
-        assert_eq!(store.purge_dropped_tasks()?, 0);
         Ok(())
     }
 }

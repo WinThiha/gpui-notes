@@ -3837,7 +3837,6 @@ version = "0.8.0"
 dependencies = [
  "embed-resource",
  "gpui-kit",
- "markdown",
  "notify",
  "raw-window-handle",
  "semver",

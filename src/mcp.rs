@@ -1,25 +1,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, Write},
-    ops::Range,
     path::Path,
-    sync::Arc,
     time::UNIX_EPOCH,
 };
 
 use serde_json::{Value, json};
 
-use crate::{
-    store::{Note, Store, has_private_tag, is_private_folder, is_revision_conflict, reject_private_content},
-    tasks::{NoteTask, SimpleDate, TaskStatus},
-};
+use crate::store::{Note, Store, is_private_folder, is_revision_conflict, reject_private_content};
 
 const PROTOCOL: &str = "2025-03-26";
 const MAX_WRITE: usize = 10 * 1024 * 1024;
-const RESOURCES: [(&str, &str); 3] = [
+const RESOURCES: [(&str, &str); 1] = [
     ("notes://index", "Vault index"),
-    ("notes://tasks/open", "Open tasks"),
-    ("notes://tasks/completed", "Completed tasks"),
 ];
 
 struct Tool {
@@ -34,9 +27,6 @@ struct Tool {
 fn tools() -> Vec<Tool> {
     let string = json!({"type":"string"});
     let boolean = json!({"type":"boolean","default":false});
-    let offset = json!({"type":"integer","minimum":0});
-    let date = json!({"type":"string","format":"date"});
-    let status = json!({"type":"string","enum":["open","done","dropped"]});
     macro_rules! tool {
         ($name:literal, $description:literal, $read:expr, $destructive:expr, $idempotent:expr,
          [$($required:literal),*], {$($properties:tt)*}) => {
@@ -70,22 +60,6 @@ fn tools() -> Vec<Tool> {
             {"path":string,"expected_revision":string,"old_text":string,"new_text":string,"append":string}),
         tool!("delete_note", "Move a note to the trash.", false, true, true, ["path"],
             {"path":string,"expected_revision":string}),
-        tool!("list_tasks", "List tasks by status or note.", true, false, true, [],
-            {"status":{"type":"string","enum":["open","done","dropped","all"],"default":"open"},
-             "note_path":string,"folder":string,"tag":string}),
-        tool!("add_task", "Add a task to a note.", false, false, false, ["label","note_path"],
-            {"label":string,"note_path":string,
-             "status":{"type":"string","enum":["open","done","dropped"],"default":"open"},
-             "due":date,"heading":string,"expected_revision":string}),
-        tool!("update_task", "Change a task's status.", false, true, false,
-            ["note_path","revision","marker_start","marker_end"],
-            {"note_path":string,"revision":string,"marker_start":offset,"marker_end":offset,
-             "status":status,"checked":{"type":"boolean"}}),
-        tool!("reorder_task", "Swap tasks within a checklist.", false, true, false,
-            ["note_path","revision","marker_start","marker_end"],
-            {"note_path":string,"revision":string,"marker_start":offset,"marker_end":offset,
-             "direction":{"type":"string","enum":["up","down"]},
-             "target_marker_start":offset,"target_marker_end":offset}),
     ]
 }
 
@@ -216,14 +190,6 @@ impl Server {
     fn read_resource(&self, uri: &str) -> Option<Value> {
         let (mime, text) = match uri {
             "notes://index" => ("application/json", self.index().to_string()),
-            "notes://tasks/open" => (
-                "application/json",
-                self.list_tasks(&json!({"status":"open"})).ok()?.to_string(),
-            ),
-            "notes://tasks/completed" => (
-                "application/json",
-                self.list_tasks(&json!({"status":"done"})).ok()?.to_string(),
-            ),
             _ => {
                 let path = decode_path(uri.strip_prefix("notes://note/")?)?;
                 let note = self.find_note(&path).ok()?;
@@ -283,7 +249,6 @@ impl Server {
     fn index(&self) -> Value {
         let mut folders = BTreeSet::new();
         let mut tags = BTreeMap::new();
-        let mut counts = [0; 3];
         let mut note_count = 0;
         for note in self.visible_notes() {
             note_count += 1;
@@ -295,16 +260,8 @@ impl Server {
             for tag in &note.tags {
                 *tags.entry(tag).or_insert(0) += 1;
             }
-            for task in &note.tasks {
-                counts[match task.status {
-                    TaskStatus::Open => 0,
-                    TaskStatus::Done => 1,
-                    TaskStatus::Dropped => 2,
-                }] += 1;
-            }
         }
-        json!({"note_count":note_count,"folders":folders,"tags":tags,"open_tasks":counts[0],
-            "done_tasks":counts[1],"dropped_tasks":counts[2]})
+        json!({"note_count":note_count,"folders":folders,"tags":tags})
     }
 
     fn call(&mut self, name: &str, args: &Value) -> ToolResult {
@@ -314,9 +271,6 @@ impl Server {
             "read_note" => self.read_note(args),
             "create_note" => self.create_note(args),
             "update_note" | "patch_note" | "delete_note" => self.edit_note(name, args),
-            "list_tasks" => self.list_tasks(args),
-            "add_task" => self.add_task(args),
-            "update_task" | "reorder_task" => self.edit_task(name, args),
             _ => unreachable!("only registered tools are dispatched"),
         }
     }
@@ -337,8 +291,6 @@ impl Server {
             .map(|note| {
                 json!({"path":self.path(note),"title":note.title,"folder":note.folder,
                 "ext":extension(note),"tags":note.tags,"modified_unix":modified(note),
-                "open_tasks":note.tasks.iter().filter(|task| task.is_open()).count(),
-                "completed_tasks":note.tasks.iter().filter(|task| task.is_done()).count(),
                 "revision":note.revision_hash})
             })
             .collect();
@@ -382,14 +334,9 @@ impl Server {
 
     fn read_note(&self, args: &Value) -> ToolResult {
         let note = self.find_note(required(args, "path")?)?;
-        let tasks: Vec<_> = note
-            .tasks
-            .iter()
-            .map(|task| self.task_json(note, task))
-            .collect();
         Ok(
             json!({"path":self.path(note),"title":note.title,"folder":note.folder,
-            "content":note.content,"tags":note.tags,"tasks":tasks,
+            "content":note.content,"tags":note.tags,
             "modified_unix":modified(note),"revision":note.revision_hash}),
         )
     }
@@ -486,8 +433,7 @@ impl Server {
         }
         let note = self.stored_note(&path)?;
         Ok(json!({"path":relative,"revision":note.revision_hash,
-            "tags":note.tags.iter().filter(|tag| tag.as_str() != "private").collect::<Vec<_>>(),
-            "open_tasks":note.tasks.iter().filter(|task| task.is_open()).count()}))
+            "tags":note.tags.iter().filter(|tag| tag.as_str() != "private").collect::<Vec<_>>()}))
     }
 
     fn stored_note(&self, path: &Path) -> Result<&Note, Value> {
@@ -515,167 +461,6 @@ impl Server {
             Ok(note) => revision_error(path, Some(&note.revision_hash)),
             Err(_) => revision_error(path, None),
         }
-    }
-
-    fn list_tasks(&self, args: &Value) -> ToolResult {
-        let status = string(args, "status")?.unwrap_or("open");
-        if !matches!(status, "all" | "open" | "done" | "dropped") {
-            return Err(error("Unknown task status"));
-        }
-        let folder = string(args, "folder")?;
-        let tag = string(args, "tag")?;
-        let path = string(args, "note_path")?
-            .map(|path| self.find_note(path))
-            .transpose()?;
-        let mut tasks = Vec::new();
-        for note in self.visible_notes() {
-            if path.is_some_and(|selected| selected.path != note.path)
-                || !matches_filter(note, folder, tag)
-            {
-                continue;
-            }
-            for task in &note.tasks {
-                let matched = match status {
-                    "open" => task.is_open(),
-                    "done" => task.is_done(),
-                    "dropped" => task.is_dropped(),
-                    _ => true,
-                };
-                if matched {
-                    tasks.push(self.task_json(note, task));
-                }
-            }
-        }
-        Ok(json!({"tasks":tasks}))
-    }
-
-    fn task_json(&self, note: &Note, task: &NoteTask) -> Value {
-        let status = match task.status {
-            TaskStatus::Open => "open",
-            TaskStatus::Done => "done",
-            TaskStatus::Dropped => "dropped",
-        };
-        let line_number = note.content[..task.line.start]
-            .bytes()
-            .filter(|&b| b == b'\n')
-            .count()
-            + 1;
-        json!({"note_path":self.path(note),"note_title":note.title,"folder":note.folder,
-            "revision":note.revision_hash,
-            "marker_start":task.marker.start,"marker_end":task.marker.end,"line_number":line_number,
-            "label":task.label,"status":status,"checked":task.checked,
-            "due":task.due.map(|d| d.format()),
-            "list_id":task.list_id,"reorderable":note.tasks.iter().any(|other| same_list(task, other))})
-    }
-
-    fn add_task(&mut self, args: &Value) -> ToolResult {
-        let label = required(args, "label")?.trim();
-        if label.is_empty() || label.contains(['\r', '\n']) {
-            return Err(error("Expected a nonempty single-line task label"));
-        }
-        if has_private_tag(label) {
-            return Err(error("Task labels cannot include #private via MCP"));
-        }
-        let status = task_status(args)?.unwrap_or(TaskStatus::Open);
-        let due = date(args, "due")?;
-        let heading = string(args, "heading")?;
-        let expected = string(args, "expected_revision")?;
-        let date_bytes = usize::from(due.is_some()) * 15;
-        // The task marker uses six bytes and the insertion can add three line endings.
-        let added_bytes = label.len() + date_bytes + 6 + 6;
-        check_size(added_bytes)?;
-        let path = self.find_note(required(args, "note_path")?)?.path.clone();
-        let note = self.stored_note(&path)?;
-        if note.is_private() {
-            return Err(error("Note not found"));
-        }
-        let relative = self.path(note);
-        self.find_note(&relative)?;
-        check_revision(note, &relative, expected)?;
-        check_size(note.revision.len() + added_bytes)?;
-        let hash = note.revision_hash.clone();
-        let result = self
-            .store
-            .add_task(&path, Some(&hash), label, status, due, heading);
-        let task_index = self.check_write(result, &relative)?;
-        let note = self.find_note(&relative)?;
-        Ok(json!({"note_path":relative,"revision":note.revision_hash,
-            "task":self.task_json(note, &note.tasks[task_index])}))
-    }
-
-    fn edit_task(&mut self, name: &str, args: &Value) -> ToolResult {
-        let note = self.find_note(required(args, "note_path")?)?;
-        let relative = self.path(note);
-        check_revision(note, &relative, Some(required(args, "revision")?))?;
-        let path = note.path.clone();
-        let marker = marker_range(args, "marker_start", "marker_end")?
-            .ok_or_else(|| error("Expected both marker offsets"))?;
-        let index = note
-            .tasks
-            .iter()
-            .position(|task| task.marker == marker)
-            .ok_or_else(|| revision_error(&relative, Some(&note.revision_hash)))?;
-        let task = &note.tasks[index];
-        let revision = Arc::clone(&note.revision);
-
-        if name == "reorder_task" {
-            let target = marker_range(args, "target_marker_start", "target_marker_end")?;
-            let direction = string(args, "direction")?;
-            let partner = match (target, direction) {
-                (Some(target), None) => note
-                    .tasks
-                    .iter()
-                    .find(|other| other.marker == target && same_list(task, other)),
-                (None, Some("up")) => note.tasks[..index]
-                    .iter()
-                    .rev()
-                    .find(|other| same_list(task, other)),
-                (None, Some("down")) => note.tasks[index + 1..]
-                    .iter()
-                    .find(|other| same_list(task, other)),
-                _ => return Err(error("Provide up/down or both target marker offsets")),
-            }
-            .ok_or_else(|| error("No matching task in the same checklist"))?;
-            let growth = swap_growth_bound(note, task, partner);
-            check_size(revision.len().saturating_add(growth))?;
-            let result = self
-                .store
-                .swap_tasks(&path, &revision, marker, partner.marker.clone());
-            let start = self.check_write(result, &relative)?;
-            let note = self.find_note(&relative)?;
-            let moved = note
-                .tasks
-                .iter()
-                .find(|task| task.marker.start == start)
-                .ok_or_else(|| error("Moved task not found"))?;
-            return Ok(json!({"note_path":relative,"revision":note.revision_hash,
-                "new_marker_start":start,"new_marker_end":moved.marker.end}));
-        }
-
-        let checked = flag(args, "checked")?;
-        let status = task_status(args)?.or_else(|| {
-            checked.map(|checked| {
-                if checked {
-                    TaskStatus::Done
-                } else {
-                    TaskStatus::Open
-                }
-            })
-        });
-        if status.is_none() {
-            return Err(error("Provide status or checked"));
-        }
-        let result = self.store.update_task(&path, &revision, marker.clone(), status);
-        self.check_write(result, &relative)?;
-        let note = self.find_note(&relative)?;
-        let task = note
-            .tasks
-            .iter()
-            .find(|task| task.marker == marker)
-            .ok_or_else(|| error("Updated task not found"))?;
-        Ok(
-            json!({"note_path":relative,"revision":note.revision_hash,"task":self.task_json(note, task)}),
-        )
     }
 }
 
@@ -726,7 +511,7 @@ fn io_error(err: io::Error) -> Value {
 }
 
 fn revision_error(path: &str, current: Option<&str>) -> Value {
-    json!({"error":"REVISION_CONFLICT","message":"The note or task changed on disk.",
+    json!({"error":"REVISION_CONFLICT","message":"The note changed on disk.",
         "path":path,"current_revision":current})
 }
 
@@ -770,56 +555,6 @@ fn integer(args: &Value, key: &str) -> Result<Option<usize>, Value> {
                 .ok_or_else(|| error(&format!("Expected a nonnegative integer for {key}")))
         })
         .transpose()
-}
-
-fn date(args: &Value, key: &str) -> Result<Option<SimpleDate>, Value> {
-    if args[key].is_null() {
-        return Ok(None);
-    }
-    SimpleDate::parse(required(args, key)?)
-        .map(Some)
-        .ok_or_else(|| error(&format!("Expected YYYY-MM-DD for {key}")))
-}
-
-fn task_status(args: &Value) -> Result<Option<TaskStatus>, Value> {
-    Ok(match string(args, "status")? {
-        Some("open") => Some(TaskStatus::Open),
-        Some("done") => Some(TaskStatus::Done),
-        Some("dropped") => Some(TaskStatus::Dropped),
-        None => None,
-        _ => return Err(error("Unknown task status")),
-    })
-}
-
-fn marker_range(args: &Value, start: &str, end: &str) -> Result<Option<Range<usize>>, Value> {
-    match (integer(args, start)?, integer(args, end)?) {
-        (Some(start), Some(end)) if start < end => Ok(Some(start..end)),
-        (None, None) => Ok(None),
-        _ => Err(error("Expected a valid pair of marker offsets")),
-    }
-}
-
-fn same_list(task: &NoteTask, other: &NoteTask) -> bool {
-    task.marker != other.marker
-        && task.list_id.is_some()
-        && task.list_id == other.list_id
-        && task.blockquote_depth == other.blockquote_depth
-}
-
-fn swap_growth_bound(note: &Note, task: &NoteTask, partner: &NoteTask) -> usize {
-    // Each moved continuation line may gain up to the width of the new prefix.
-    // Normalizing tabs to spaces can add up to three bytes per tab.
-    let growth = |from: &NoteTask, to: &NoteTask| {
-        let prefix = to.marker.start.saturating_sub(to.item.start) * 4 + 1;
-        let item = note.content[from.item.clone()].trim_end_matches(['\r', '\n']);
-        let lines = item.bytes().filter(|&b| matches!(b, b'\r' | b'\n')).count();
-        let tabs = item.bytes().filter(|&b| b == b'\t').count();
-        prefix.saturating_mul(lines).saturating_add(3 * tabs)
-    };
-    // The two slots can each gain a space after the list marker.
-    2_usize
-        .saturating_add(growth(task, partner))
-        .saturating_add(growth(partner, task))
 }
 
 fn extension(note: &Note) -> &str {
