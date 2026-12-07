@@ -48,6 +48,10 @@ For a PowerShell installation, save and run [install.ps1](install.ps1). The scri
 | `notes.exe --quit` | Quit Notes for the selected folder |
 | `notes.exe --quit-all` | Quit all running Notes instances |
 
+## Storage / Sync
+
+By default, notes live in `Documents\Notes` (configurable in **Settings → Storage**). You can also mount a local synced folder (such as OneDrive, Dropbox, or iCloud Drive) and optionally enable **Google Drive (BYOK)** sync, which keeps a local mirror (defaulting to `%APPDATA%\Notes\drive-sync\gpui-notes`) and syncs using your own Google Cloud OAuth credentials. See [docs/google-drive-byok.md](docs/google-drive-byok.md) for the step-by-step setup guide.
+
 ## AI Agent / MCP Support
 
 `notes-mcp.exe` is a local MCP server that clients launch over standard input and output. The Windows installer places it next to `notes.exe` and offers optional checkboxes under **AI / MCP integrations** to register it automatically. It is also available as a standalone release asset.

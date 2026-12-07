@@ -96,21 +96,49 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncMount {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+impl SyncMount {
+    pub fn new(name: impl Into<String>, path: PathBuf) -> Self {
+        Self {
+            name: name.into(),
+            path,
+        }
+    }
+
+    pub fn from_path(path: PathBuf) -> Option<Self> {
+        let name = path.file_name()?.to_str()?.to_string();
+        Some(Self { name, path })
+    }
+}
+
 pub struct Store {
     pub root: PathBuf,
     pub notes: Vec<Note>,
-    pub synced_folder: Option<PathBuf>,
+    pub mounts: Vec<SyncMount>,
 }
 
 impl Store {
     pub fn open(root: PathBuf) -> io::Result<Store> {
-        Self::open_with_sync(root, None)
+        Self::open_with_mounts(root, Vec::new())
     }
 
     pub fn open_with_sync(root: PathBuf, synced_folder: Option<PathBuf>) -> io::Result<Self> {
+        let mounts = synced_folder
+            .and_then(SyncMount::from_path)
+            .into_iter()
+            .collect();
+        Self::open_with_mounts(root, mounts)
+    }
+
+    pub fn open_with_mounts(root: PathBuf, mounts: Vec<SyncMount>) -> io::Result<Self> {
         fs::create_dir_all(&root)?;
         let mut store = Store {
-            synced_folder,
+            mounts,
             root,
             notes: Vec::new(),
         };
@@ -154,74 +182,117 @@ impl Store {
 
     pub fn sync_from_disk(&mut self) -> bool {
         let mut incoming = Self::scan_disk_snapshot(&self.root);
-        if let Some(root) = self.active_synced_root() {
-            incoming.extend(Self::scan_disk_snapshot(root).into_iter().map(|note| {
-                self.mount_note(note, root)
+        let active: Vec<SyncMount> = self.active_mounts().into_iter().cloned().collect();
+        for mount in &active {
+            incoming.extend(Self::scan_disk_snapshot(&mount.path).into_iter().map(|note| {
+                self.mount_note(note, &mount.path)
             }));
         }
         self.apply_disk_snapshot(incoming)
     }
 
     pub fn validate_synced_folder(local: &Path, synced: &Path) -> io::Result<()> {
-        let absolute_synced = std::path::absolute(synced)?;
+        let name = synced.file_name().and_then(|name| name.to_str())
+            .ok_or_else(|| invalid_input("Choose a named synced folder."))?;
+        let candidate = SyncMount::new(name, synced.to_path_buf());
+        Self::validate_mount(local, &[], &candidate)
+    }
+
+    pub fn validate_mount(local: &Path, existing: &[SyncMount], candidate: &SyncMount) -> io::Result<()> {
+        if candidate.name.is_empty() || candidate.name.contains(['/', '\\']) {
+            return Err(invalid_input("Choose a named synced folder."));
+        }
+        normalize_relative(&candidate.name)?;
+        let absolute_synced = std::path::absolute(&candidate.path)?;
         for ancestor in absolute_synced.ancestors() {
             if is_link(ancestor, &fs::symlink_metadata(ancestor)?) {
                 return Err(invalid_input("The synced folder and its ancestors cannot be symlinks or junctions."));
             }
         }
         let local_identity = path_identity(local)?;
-        let synced_identity = path_identity(synced)?;
+        let synced_identity = path_identity(&candidate.path)?;
         if local_identity.starts_with(&synced_identity) || synced_identity.starts_with(&local_identity) {
             return Err(invalid_input("The synced folder and local notes folder must be separate."));
         }
-        let name = synced.file_name().and_then(|name| name.to_str())
-            .ok_or_else(|| invalid_input("Choose a named synced folder."))?;
-        normalize_relative(name)?;
         for entry in fs::read_dir(local)? {
             let entry = entry?;
-            if folder_names_match(&entry.file_name().to_string_lossy(), name) {
+            if folder_names_match(&entry.file_name().to_string_lossy(), &candidate.name) {
                 return Err(invalid_input("A local item already uses the synced folder's name."));
             }
         }
-        fs::read_dir(synced)?;
+        for other in existing {
+            if other == candidate {
+                continue;
+            }
+            if folder_names_match(&other.name, &candidate.name) {
+                return Err(invalid_input("Another synced folder already uses that name."));
+            }
+            if let Ok(other_identity) = path_identity(&other.path)
+                && (other_identity.starts_with(&synced_identity) || synced_identity.starts_with(&other_identity))
+            {
+                return Err(invalid_input("Synced folders cannot overlap each other."));
+            }
+        }
+        fs::read_dir(&candidate.path)?;
         Ok(())
     }
 
-    pub fn synced_name(&self) -> Option<&str> {
-        self.synced_folder.as_deref()?.file_name()?.to_str()
+    pub fn active_mounts(&self) -> Vec<&SyncMount> {
+        let mut active: Vec<&SyncMount> = Vec::new();
+        let mut accepted: Vec<SyncMount> = Vec::new();
+        for mount in &self.mounts {
+            if Self::validate_mount(&self.root, &accepted, mount).is_ok() {
+                active.push(mount);
+                accepted.push(mount.clone());
+            }
+        }
+        active
     }
 
-    pub fn active_synced_root(&self) -> Option<&Path> {
-        let synced = self.synced_folder.as_deref()?;
-        Self::validate_synced_folder(&self.root, synced).ok()?;
-        Some(synced)
+    pub fn is_mount_available(&self, path: &Path) -> bool {
+        self.active_mounts().iter().any(|mount| mount.path == path)
+    }
+
+    pub fn is_active_mount_name(&self, name: &str) -> bool {
+        self.active_mounts().iter().any(|mount| folder_names_match(&mount.name, name))
+    }
+
+    pub fn mount_for_path(&self, path: &Path) -> Option<&SyncMount> {
+        self.mounts.iter().find(|mount| path.starts_with(&mount.path))
     }
 
     fn root_for(&self, path: &Path) -> io::Result<&Path> {
         if path.starts_with(&self.root) {
             Ok(&self.root)
-        } else if let Some(synced) = self.synced_folder.as_deref().filter(|root| path.starts_with(root)) {
-            Self::validate_synced_folder(&self.root, synced)?;
-            Ok(synced)
+        } else if let Some(mount) = self.mounts.iter().find(|mount| path.starts_with(&mount.path)) {
+            let others: Vec<SyncMount> = self.mounts.iter()
+                .filter(|other| *other != mount)
+                .cloned()
+                .collect();
+            Self::validate_mount(&self.root, &others, mount)?;
+            Ok(&mount.path)
         } else {
             Err(invalid_input("Path escapes the notes vault."))
         }
     }
 
     fn mount_note(&self, mut note: Note, root: &Path) -> Note {
-        if root != self.root && self.synced_folder.as_deref() == Some(root) {
+        if root != self.root
+            && let Some(mount) = self.mounts.iter().find(|mount| mount.path == root)
+        {
             note.synced = true;
-            let name = self.synced_name().unwrap_or_default();
-            note.folder = if note.folder.is_empty() { name.to_string() } else { join_folder(name, &note.folder) };
+            note.folder = if note.folder.is_empty() {
+                mount.name.clone()
+            } else {
+                join_folder(&mount.name, &note.folder)
+            };
         }
         note
     }
 
     pub(crate) fn is_private_destination(&self, folder: &str) -> bool {
         is_private_folder(folder) || folder.split_once('/').is_some_and(|(first, rest)| {
-            self.synced_name().is_some_and(|name| folder_names_match(name, first))
-                && self.active_synced_root().is_some()
-                && is_private_folder(rest)
+            self.is_active_mount_name(first) && is_private_folder(rest)
         })
     }
 
@@ -231,13 +302,13 @@ impl Store {
         }
         let relative = normalize_relative(relative)?;
         let (first, rest) = relative.split_once('/').unwrap_or((&relative, ""));
-        if let Some(name) = self.synced_name().filter(|name| folder_names_match(first, name)) {
+        if let Some(mount) = self.mounts.iter().find(|mount| folder_names_match(first, &mount.name)) {
             // A local collision keeps the existing local namespace accessible.
-            if !self.root.join(name).exists() {
-                let synced = self.active_synced_root().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "Synced folder is unavailable.")
-                })?;
-                return Ok(if rest.is_empty() { synced.to_path_buf() } else { synced.join(rest) });
+            if !self.root.join(&mount.name).exists() {
+                if !self.is_mount_available(&mount.path) {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "Synced folder is unavailable."));
+                }
+                return Ok(if rest.is_empty() { mount.path.clone() } else { mount.path.join(rest) });
             }
         }
         Ok(self.root.join(relative))
@@ -247,9 +318,13 @@ impl Store {
         if let Ok(relative) = path.strip_prefix(&self.root) {
             return normalize_relative(relative.to_str()?).ok();
         }
-        let relative = path.strip_prefix(self.synced_folder.as_deref()?).ok()?;
-        let relative = normalize_relative(relative.to_str()?).ok()?;
-        Some(join_folder(self.synced_name()?, &relative))
+        for mount in &self.mounts {
+            if let Ok(relative) = path.strip_prefix(&mount.path) {
+                let relative = normalize_relative(relative.to_str()?).ok()?;
+                return Some(join_folder(&mount.name, &relative));
+            }
+        }
+        None
     }
 
     fn read_note_bytes(&self, path: &Path) -> io::Result<(Vec<u8>, SystemTime)> {
@@ -340,13 +415,11 @@ impl Store {
     pub fn folders(&self) -> Vec<String> {
         let mut set = std::collections::BTreeSet::new();
         collect_dirs(&self.root, &self.root, &mut set);
-        if let Some(root) = self.active_synced_root()
-            && let Some(name) = self.synced_name()
-        {
-            set.insert(name.to_string());
+        for mount in self.active_mounts() {
+            set.insert(mount.name.clone());
             let mut synced = std::collections::BTreeSet::new();
-            collect_dirs(root, root, &mut synced);
-            set.extend(synced.into_iter().map(|folder| join_folder(name, &folder)));
+            collect_dirs(&mount.path, &mount.path, &mut synced);
+            set.extend(synced.into_iter().map(|folder| join_folder(&mount.name, &folder)));
         }
         set.into_iter().collect()
     }
@@ -470,7 +543,7 @@ impl Store {
             .split(['/', '\\'])
             .enumerate()
             .map(|(index, part)| {
-                if index == 0 && self.synced_name().is_some_and(|name| folder_names_match(name, part)) {
+                if index == 0 && self.mounts.iter().any(|mount| folder_names_match(&mount.name, part)) {
                     part.to_string()
                 } else {
                     sanitize(part)
@@ -1804,6 +1877,160 @@ mod tests {
 
         let _ = fs::remove_dir(&inner_link);
         let _ = fs::remove_dir(&linked_root);
+        Ok(())
+    }
+
+    #[test]
+    fn open_with_mounts_supports_two_mounts_simultaneously() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let local = root.path().join("local");
+        let synced = root.path().join("synced");
+        let drive = root.path().join("drive-mirror");
+        fs::create_dir_all(&local)?;
+        fs::create_dir_all(&synced)?;
+        fs::create_dir_all(drive.join("Work"))?;
+
+        let local_note = local.join("Local.md");
+        let synced_note = synced.join("Synced.md");
+        let drive_note = drive.join("Work").join("Plan.md");
+        fs::write(&local_note, "local")?;
+        fs::write(&synced_note, "synced")?;
+        fs::write(&drive_note, "drive")?;
+
+        let mut store = Store::open_with_mounts(
+            local.clone(),
+            vec![
+                SyncMount::new("Synced", synced.clone()),
+                SyncMount::new("gpui-notes", drive.clone()),
+            ],
+        )?;
+
+        assert_eq!(store.active_mounts().len(), 2);
+        assert_eq!(store.notes.len(), 3);
+
+        let local_entry = &store.notes[store.index_of(&local_note).unwrap()];
+        assert!(!local_entry.synced);
+        assert_eq!(local_entry.folder, "");
+
+        let synced_entry = &store.notes[store.index_of(&synced_note).unwrap()];
+        assert!(synced_entry.synced);
+        assert_eq!(synced_entry.folder, "Synced");
+
+        let drive_entry = &store.notes[store.index_of(&drive_note).unwrap()];
+        assert!(drive_entry.synced);
+        assert_eq!(drive_entry.folder, "gpui-notes/Work");
+
+        assert_eq!(store.folders(), ["Synced", "gpui-notes", "gpui-notes/Work"]);
+
+        let created_synced = store.create_with_content("Synced", "NewSynced", "md", "hello")?;
+        let created_drive = store.create_with_content("gpui-notes/Work", "NewDrive", "md", "world")?;
+        assert_eq!(created_synced, synced.join("NewSynced.md"));
+        assert_eq!(created_drive, drive.join("Work").join("NewDrive.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn validate_mount_rejects_duplicate_names_and_pairwise_overlap() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let local = root.path().join("local");
+        let mount_a = root.path().join("mount-a");
+        let mount_a_sub = mount_a.join("nested");
+        let mount_b = root.path().join("mount-b");
+        fs::create_dir_all(&local)?;
+        fs::create_dir_all(&mount_a_sub)?;
+        fs::create_dir_all(&mount_b)?;
+
+        let existing = vec![SyncMount::new("Shared", mount_a.clone())];
+
+        assert!(Store::validate_mount(&local, &existing, &SyncMount::new("Shared", mount_b.clone())).is_err());
+        assert!(Store::validate_mount(&local, &existing, &SyncMount::new("Other", mount_a.clone())).is_err());
+        assert!(Store::validate_mount(&local, &existing, &SyncMount::new("Child", mount_a_sub.clone())).is_err());
+
+        let child_existing = vec![SyncMount::new("Child", mount_a_sub)];
+        assert!(Store::validate_mount(&local, &child_existing, &SyncMount::new("Parent", mount_a)).is_err());
+
+        assert!(Store::validate_mount(&local, &existing, &SyncMount::new("gpui-notes", mount_b)).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn private_subfolder_detected_inside_second_mount() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let local = root.path().join("local");
+        let mount1 = root.path().join("synced");
+        let mount2 = root.path().join("drive-mirror");
+        fs::create_dir_all(&local)?;
+        fs::create_dir_all(&mount1)?;
+        fs::create_dir_all(mount2.join("Private"))?;
+        fs::create_dir_all(mount2.join("pRiVaTe").join("Nested"))?;
+        fs::create_dir_all(mount2.join("Public"))?;
+
+        let secret = mount2.join("Private").join("Secret.md");
+        let deep = mount2.join("pRiVaTe").join("Nested").join("Deep.md");
+        let open = mount2.join("Public").join("Open.md");
+        fs::write(&secret, "secret")?;
+        fs::write(&deep, "deep secret")?;
+        fs::write(&open, "public")?;
+
+        let store = Store::open_with_mounts(
+            local,
+            vec![
+                SyncMount::new("Synced", mount1),
+                SyncMount::new("gpui-notes", mount2),
+            ],
+        )?;
+
+        assert!(store.notes[store.index_of(&secret).unwrap()].is_private());
+        assert!(store.notes[store.index_of(&deep).unwrap()].is_private());
+        assert!(!store.notes[store.index_of(&open).unwrap()].is_private());
+        assert!(store.is_private_destination("gpui-notes/Private"));
+        assert!(store.is_private_destination("gpui-notes/pRiVaTe/Nested"));
+        assert!(!store.is_private_destination("gpui-notes/Public"));
+        Ok(())
+    }
+
+    #[test]
+    fn virtual_path_and_relative_path_round_trip_across_mounts() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let local = root.path().join("local");
+        let mount1 = root.path().join("synced");
+        let mount2 = root.path().join("drive-mirror");
+        fs::create_dir_all(&local)?;
+        fs::create_dir_all(&mount1)?;
+        fs::create_dir_all(&mount2)?;
+
+        let mut store = Store::open_with_mounts(
+            local.clone(),
+            vec![
+                SyncMount::new("Synced", mount1.clone()),
+                SyncMount::new("gpui-notes", mount2.clone()),
+            ],
+        )?;
+
+        assert_eq!(store.virtual_path("Synced")?, mount1);
+        assert_eq!(store.virtual_path("gpui-notes")?, mount2);
+
+        let local_rel = "Notes/Local.md";
+        let local_virt = store.virtual_path(local_rel)?;
+        assert_eq!(local_virt, local.join("Notes/Local.md"));
+        assert_eq!(store.relative_path(&local_virt).as_deref(), Some(local_rel));
+
+        let synced_rel = "Synced/Sub/One.md";
+        let synced_virt = store.virtual_path(synced_rel)?;
+        assert_eq!(synced_virt, mount1.join("Sub/One.md"));
+        assert_eq!(store.relative_path(&synced_virt).as_deref(), Some(synced_rel));
+
+        let drive_rel = "gpui-notes/Projects/Two.md";
+        let drive_virt = store.virtual_path(drive_rel)?;
+        assert_eq!(drive_virt, mount2.join("Projects/Two.md"));
+        assert_eq!(store.relative_path(&drive_virt).as_deref(), Some(drive_rel));
+
+        let one = store.create_with_content("Synced/Sub", "One", "md", "one")?;
+        let two = store.create_with_content("gpui-notes/Projects", "Two", "md", "two")?;
+        assert_eq!(store.relative_path(&one).as_deref(), Some(synced_rel));
+        assert_eq!(store.relative_path(&two).as_deref(), Some(drive_rel));
+        assert_eq!(store.resolve_existing_note_rel(synced_rel)?, one);
+        assert_eq!(store.resolve_existing_note_rel(drive_rel)?, two);
         Ok(())
     }
 }

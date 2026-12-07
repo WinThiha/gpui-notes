@@ -29,6 +29,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use notes::drive_auth::DriveClientConfig;
 use notes::store;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -36,7 +37,7 @@ use edit::Edit;
 use settings::{CloseAction, RelaunchAction, Settings, ThemePreference, TraySettings};
 use settings_ui::{SettingsTab, ShortcutRecorder};
 use shortcuts::*;
-use store::{Note, SearchHit, Store, is_revision_conflict};
+use store::{Note, SearchHit, Store, SyncMount, is_revision_conflict};
 use tray::{TrayCommand, TrayCommands, TrayHandle, WindowController};
 use updater::{CheckOutcome, UpdateInfo};
 use watcher::VaultWatcher;
@@ -163,8 +164,18 @@ pub(crate) enum UpdateState {
     Error(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DriveSyncStatus {
+    Idle,
+    Connecting,
+    Syncing,
+    Synced(String),
+    Error(String),
+}
+
 pub(crate) struct NotesApp {
     store: Store,
+    window_handle: AnyWindowHandle,
     pub(crate) notes_arg: Option<PathBuf>,
     pub(crate) settings: Settings,
     pub(crate) settings_path: Option<PathBuf>,
@@ -185,10 +196,18 @@ pub(crate) struct NotesApp {
     external_conflict: Option<PathBuf>,
     dirty: bool,
     save_task: Option<Task<()>>,
-    synced_available: bool,
+    available_mounts: HashSet<PathBuf>,
     vault_watcher: Option<(Task<()>, VaultWatcher)>,
     reload_task: Option<Task<()>>,
     reload_pending: bool,
+    pub(crate) drive_sync_status: DriveSyncStatus,
+    drive_sync_in_flight: bool,
+    drive_sync_pending: bool,
+    pub(crate) drive_pending_client: Option<DriveClientConfig>,
+    pub(crate) drive_disconnect_confirm: bool,
+    pub(crate) drive_folder_input: Entity<InputState>,
+    drive_poll_task: Option<Task<()>>,
+    drive_debounce_task: Option<Task<()>>,
     status: SharedString,
     status_task: Option<Task<()>>,
     pub(crate) desktop: Desktop,
@@ -250,6 +269,11 @@ impl NotesApp {
         let shortcut_filter = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter shortcuts by action or key…")
         });
+        let drive_folder_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(settings::DEFAULT_DRIVE_FOLDER_NAME)
+                .default_value(settings.google_drive.folder_name.clone())
+        });
 
         let editor_sub = cx.subscribe_in(&editor, window, Self::on_editor_event);
         let weak_app = cx.weak_entity();
@@ -277,6 +301,7 @@ impl NotesApp {
             cx.subscribe_in(&search, window, Self::on_search_event),
             cx.subscribe_in(&title, window, Self::on_title_event),
             cx.subscribe_in(&overlay_input, window, Self::on_overlay_event),
+            cx.subscribe_in(&drive_folder_input, window, Self::on_drive_folder_event),
             cx.subscribe_in(&shortcut_filter, window, |this, _, ev, _, cx| {
                 if matches!(ev, InputEvent::Focus | InputEvent::Change) {
                     this.recorder = None;
@@ -327,9 +352,13 @@ impl NotesApp {
         };
         let check_updates = settings.general.check_updates_on_startup;
 
+        let available_mounts = Self::compute_available_mounts(&store);
+        let window_handle = Window::window_handle(window);
+
         let mut this = Self {
-            synced_available: store.active_synced_root().is_some(),
+            available_mounts,
             store,
+            window_handle,
             notes_arg,
             settings,
             settings_path,
@@ -351,6 +380,14 @@ impl NotesApp {
             save_task: None,
             reload_task: None,
             reload_pending: false,
+            drive_sync_status: DriveSyncStatus::Idle,
+            drive_sync_in_flight: false,
+            drive_sync_pending: false,
+            drive_pending_client: None,
+            drive_disconnect_confirm: false,
+            drive_folder_input,
+            drive_poll_task: None,
+            drive_debounce_task: None,
             vault_watcher: None,
             status: settings_warning.map(Into::into).unwrap_or_default(),
             status_task: None,
@@ -380,6 +417,10 @@ impl NotesApp {
         this.search.update(cx, |s, cx| s.focus(window, cx));
         if check_updates {
             this.check_for_updates(false, cx);
+        }
+        if this.settings.google_drive.enabled {
+            this.start_drive_poll(window, cx);
+            this.trigger_drive_sync(window, cx);
         }
         this
     }
@@ -501,26 +542,70 @@ impl NotesApp {
         }).detach();
     }
 
+    fn compute_available_mounts(store: &Store) -> HashSet<PathBuf> {
+        store
+            .active_mounts()
+            .into_iter()
+            .map(|mount| mount.path.clone())
+            .collect()
+    }
+
+    pub(crate) fn synced_folder_available(&self) -> bool {
+        self.settings
+            .synced_folder
+            .as_ref()
+            .is_some_and(|path| self.available_mounts.contains(path))
+    }
+
+    pub(crate) fn drive_mount_available(&self) -> bool {
+        self.settings.google_drive.enabled
+            && self
+                .settings
+                .google_drive
+                .effective_mirror_dir()
+                .is_some_and(|path| self.available_mounts.contains(&path))
+    }
+
     pub(crate) fn set_synced_folder(
         &mut self,
         folder: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(path) = &folder
-            && let Err(err) = Store::validate_synced_folder(&self.store.root, path)
-        {
-            self.fail("Could not connect synced folder", err, cx);
-            return;
+        if let Some(path) = &folder {
+            let Some(candidate) = SyncMount::from_path(path.clone()) else {
+                self.fail(
+                    "Could not connect synced folder",
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Choose a named synced folder.",
+                    ),
+                    cx,
+                );
+                return;
+            };
+            let mut other_mounts = Vec::new();
+            if self.settings.google_drive.enabled
+                && let Some(mirror_dir) = self.settings.google_drive.effective_mirror_dir()
+            {
+                other_mounts.push(SyncMount::new(
+                    self.settings.google_drive.folder_name.clone(),
+                    mirror_dir,
+                ));
+            }
+            if let Err(err) = Store::validate_mount(&self.store.root, &other_mounts, &candidate) {
+                self.fail("Could not connect synced folder", err, cx);
+                return;
+            }
         }
         if !self.flush_save(cx) {
             return;
         }
-        self.settings.synced_folder = folder.clone();
+        self.settings.synced_folder = folder;
         self.save_settings(cx);
-        self.store.synced_folder = folder;
+        self.store.mounts = configured_mounts(&self.settings);
         self.store.sync_from_disk();
-        self.synced_available = self.store.active_synced_root().is_some();
+        self.available_mounts = Self::compute_available_mounts(&self.store);
         self.reconcile_current_note(window, cx, true);
         self.reload_task = None;
         self.reload_pending = false;
@@ -541,12 +626,16 @@ impl NotesApp {
         let target = new_dir
             .clone()
             .unwrap_or_else(settings::default_notes_dir);
-        if let Some(path) = &self.settings.synced_folder
-            && let Err(err) = Store::validate_synced_folder(&target, path)
-            && err.kind() == std::io::ErrorKind::InvalidInput
-        {
-            self.fail("Could not change notes folder", err, cx);
-            return;
+        let mounts = configured_mounts(&self.settings);
+        let mut accepted = Vec::new();
+        for mount in &mounts {
+            if let Err(err) = Store::validate_mount(&target, &accepted, mount)
+                && err.kind() == std::io::ErrorKind::InvalidInput
+            {
+                self.fail("Could not change notes folder", err, cx);
+                return;
+            }
+            accepted.push(mount.clone());
         }
         if self.notes_arg.is_some() {
             if let Err(err) = Store::open(target) {
@@ -573,7 +662,7 @@ impl NotesApp {
         } else {
             None
         };
-        let new_store = match Store::open_with_sync(target.clone(), self.settings.synced_folder.clone()) {
+        let new_store = match Store::open_with_mounts(target.clone(), mounts) {
             Ok(store) => store,
             Err(err) => {
                 self.fail("Could not open folder", err, cx);
@@ -591,7 +680,7 @@ impl NotesApp {
         self.save_settings(cx);
         self.vault_watcher = None;
         self.store = new_store;
-        self.synced_available = self.store.active_synced_root().is_some();
+        self.available_mounts = Self::compute_available_mounts(&self.store);
         self.reload_task = None;
         self.reload_pending = false;
         self.current = None;
@@ -604,6 +693,501 @@ impl NotesApp {
         self.editor.update(cx, |s, cx| s.set_value("", window, cx));
         window.set_window_title(&format!("Notes — {}", self.store.root.display()));
         self.start_vault_watcher(window, cx);
+        self.refresh_after_sync(cx);
+    }
+
+    pub(crate) fn import_drive_credentials(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Google OAuth credentials.json".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let raw = std::fs::read_to_string(&path)?;
+                    notes::drive_auth::parse_google_credentials_json(&raw)
+                })
+                .await;
+            this.update_in(cx, |this, _, cx| match result {
+                Ok(client) => {
+                    this.drive_pending_client = Some(client);
+                    this.drive_sync_status = DriveSyncStatus::Idle;
+                    this.set_status("Imported Google OAuth credentials. Click Connect to sign in.", cx);
+                }
+                Err(err) => {
+                    let msg = format!("Could not import credentials.json: {err}");
+                    this.drive_sync_status = DriveSyncStatus::Error(msg.clone());
+                    this.set_status(msg, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn choose_drive_mirror_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose Google Drive local mirror folder".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(dir) = paths.into_iter().next() else { return };
+            this.update_in(cx, |this, window, cx| {
+                this.set_drive_mirror_dir(Some(dir), window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn reset_drive_mirror_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_drive_mirror_dir(None, window, cx);
+    }
+
+    fn set_drive_mirror_dir(
+        &mut self,
+        dir: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drive_sync_in_flight || matches!(self.drive_sync_status, DriveSyncStatus::Connecting) {
+            self.set_status("Wait for Google Drive sync to finish before changing the mirror folder.", cx);
+            return;
+        }
+        if self.settings.google_drive.mirror_dir == dir {
+            return;
+        }
+        let folder_name = self.settings.google_drive.folder_name.clone();
+        let target_mirror = match &dir {
+            Some(path) => path.clone(),
+            None => match settings::default_drive_mirror_dir(&folder_name) {
+                Some(path) => path,
+                None => {
+                    self.set_status("Could not determine default Google Drive mirror folder.", cx);
+                    return;
+                }
+            },
+        };
+        if let Err(err) = validate_drive_mount_candidate(
+            &self.store.root,
+            self.settings.synced_folder.as_ref(),
+            &folder_name,
+            &target_mirror,
+            dir.is_none(),
+        ) {
+            self.fail("Could not update Google Drive mirror folder", err, cx);
+            return;
+        }
+
+        if self.settings.google_drive.enabled {
+            if !self.flush_save(cx) {
+                return;
+            }
+            if let Err(err) = std::fs::create_dir_all(&target_mirror) {
+                self.fail("Could not create Google Drive mirror folder", err, cx);
+                return;
+            }
+            let other_mounts: Vec<SyncMount> = self
+                .settings
+                .synced_folder
+                .clone()
+                .and_then(SyncMount::from_path)
+                .into_iter()
+                .collect();
+            let candidate = SyncMount::new(&folder_name, target_mirror);
+            if let Err(err) = Store::validate_mount(&self.store.root, &other_mounts, &candidate) {
+                self.fail("Could not update Google Drive mirror folder", err, cx);
+                return;
+            }
+            self.settings.google_drive.mirror_dir = dir;
+            self.save_settings(cx);
+            self.store.mounts = configured_mounts(&self.settings);
+            self.store.sync_from_disk();
+            self.available_mounts = Self::compute_available_mounts(&self.store);
+            self.reconcile_current_note(window, cx, true);
+            self.reload_task = None;
+            self.reload_pending = false;
+            self.vault_watcher = None;
+            self.start_vault_watcher(window, cx);
+            self.refresh_after_sync(cx);
+            self.trigger_drive_sync(window, cx);
+        } else {
+            self.settings.google_drive.mirror_dir = dir;
+            self.save_settings(cx);
+            cx.notify();
+        }
+    }
+
+    fn sync_drive_folder_name_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let raw = self.drive_folder_input.read(cx).value().to_string();
+        let trimmed = raw.trim();
+        let sanitized = if trimmed.is_empty() || trimmed.contains(['/', '\\']) {
+            settings::DEFAULT_DRIVE_FOLDER_NAME.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        if raw != sanitized {
+            let value = sanitized.clone();
+            self.drive_folder_input
+                .update(cx, |s, cx| s.set_value(value, window, cx));
+        }
+        if self.settings.google_drive.folder_name != sanitized {
+            self.settings.google_drive.folder_name = sanitized;
+            self.settings.google_drive.folder_id = None;
+            self.save_settings(cx);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn connect_google_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.drive_sync_status, DriveSyncStatus::Connecting) {
+            return;
+        }
+        let folder_name_changed = self.sync_drive_folder_name_from_input(window, cx);
+        let Some(creds_path) = settings::drive_credentials_path() else {
+            let msg = "Could not determine config directory for Drive credentials.".to_string();
+            self.drive_sync_status = DriveSyncStatus::Error(msg.clone());
+            self.set_status(msg, cx);
+            return;
+        };
+        let client_config = if let Some(pending) = self.drive_pending_client.clone() {
+            Some(pending)
+        } else {
+            match notes::drive_auth::load_credentials(&creds_path) {
+                Ok(Some(saved)) => Some(DriveClientConfig {
+                    client_id: saved.client_id,
+                    client_secret: saved.client_secret,
+                }),
+                Ok(None) => None,
+                Err(err) => {
+                    let msg = format!("Could not read saved Drive credentials: {err}");
+                    self.drive_sync_status = DriveSyncStatus::Error(msg.clone());
+                    self.set_status(msg, cx);
+                    return;
+                }
+            }
+        };
+        let Some(client_config) = client_config else {
+            let msg = "Import your Google OAuth credentials.json first.".to_string();
+            self.drive_sync_status = DriveSyncStatus::Error(msg.clone());
+            self.set_status(msg, cx);
+            return;
+        };
+        let Some(mirror_dir) = self.settings.google_drive.effective_mirror_dir() else {
+            let msg = "Could not determine Google Drive mirror folder.".to_string();
+            self.drive_sync_status = DriveSyncStatus::Error(msg.clone());
+            self.set_status(msg, cx);
+            return;
+        };
+        let folder_name = self.settings.google_drive.folder_name.clone();
+        if let Err(err) = validate_drive_mount_candidate(
+            &self.store.root,
+            self.settings.synced_folder.as_ref(),
+            &folder_name,
+            &mirror_dir,
+            true,
+        ) {
+            let msg = format!("Invalid Google Drive mount: {err}");
+            self.drive_sync_status = DriveSyncStatus::Error(msg.clone());
+            self.set_status(msg, cx);
+            return;
+        }
+
+        self.drive_sync_status = DriveSyncStatus::Connecting;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let auth_result = cx
+                .background_executor()
+                .spawn(async move {
+                    notes::drive_auth::connect_interactive(client_config, open_browser_url)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| match auth_result {
+                Ok(result) => {
+                    if let Err(err) =
+                        notes::drive_auth::save_credentials(&creds_path, &result.credentials)
+                    {
+                        let msg = format!("Could not save Drive credentials: {err}");
+                        this.drive_sync_status = DriveSyncStatus::Error(msg.clone());
+                        this.set_status(msg, cx);
+                        return;
+                    }
+                    if let Err(err) = std::fs::create_dir_all(&mirror_dir) {
+                        let msg = format!("Could not create Drive mirror folder: {err}");
+                        this.drive_sync_status = DriveSyncStatus::Error(msg.clone());
+                        this.set_status(msg, cx);
+                        return;
+                    }
+                    this.drive_pending_client = None;
+                    this.drive_disconnect_confirm = false;
+                    this.settings.google_drive.enabled = true;
+                    this.settings.google_drive.account_email = result.email;
+                    if folder_name_changed || this.settings.google_drive.folder_name != folder_name {
+                        this.settings.google_drive.folder_id = None;
+                    }
+                    this.save_settings(cx);
+                    this.store.mounts = configured_mounts(&this.settings);
+                    this.store.sync_from_disk();
+                    this.available_mounts = Self::compute_available_mounts(&this.store);
+                    this.reconcile_current_note(window, cx, true);
+                    this.reload_task = None;
+                    this.reload_pending = false;
+                    this.vault_watcher = None;
+                    this.start_vault_watcher(window, cx);
+                    this.refresh_after_sync(cx);
+                    this.start_drive_poll(window, cx);
+                    this.trigger_drive_sync(window, cx);
+                }
+                Err(err) => {
+                    let msg = format!("Google Drive sign-in failed: {err}");
+                    this.drive_sync_status = DriveSyncStatus::Error(msg.clone());
+                    this.set_status(msg, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn trigger_drive_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings.google_drive.enabled {
+            return;
+        }
+        if self.drive_sync_in_flight {
+            self.drive_sync_pending = true;
+            return;
+        }
+        let Some(creds_path) = settings::drive_credentials_path() else {
+            self.drive_sync_status =
+                DriveSyncStatus::Error("Missing config directory for Drive credentials.".into());
+            cx.notify();
+            return;
+        };
+        let Some(mirror_dir) = self.settings.google_drive.effective_mirror_dir() else {
+            self.drive_sync_status =
+                DriveSyncStatus::Error("Missing Google Drive mirror folder.".into());
+            cx.notify();
+            return;
+        };
+        let folder_name = self.settings.google_drive.folder_name.clone();
+        let folder_id = self.settings.google_drive.folder_id.clone();
+
+        self.drive_sync_in_flight = true;
+        self.drive_sync_pending = false;
+        self.drive_sync_status = DriveSyncStatus::Syncing;
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let sync_result = cx
+                .background_executor()
+                .spawn(async move {
+                    let creds = notes::drive_auth::load_credentials(&creds_path)?.ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "Google Drive credentials missing. Please reconnect.",
+                        )
+                    })?;
+                    let (access_token, _) = notes::drive_auth::refresh_access_token(&creds)?;
+                    let api = notes::drive_sync::HttpDriveApi::new(access_token);
+                    notes::drive_sync::sync_once(
+                        &api,
+                        &mirror_dir,
+                        &folder_name,
+                        folder_id.as_deref(),
+                    )
+                })
+                .await;
+
+            this.update_in(cx, |this, window, cx| {
+                this.drive_sync_in_flight = false;
+                if !this.settings.google_drive.enabled {
+                    this.drive_sync_pending = false;
+                    return;
+                }
+                match sync_result {
+                    Ok(report) => {
+                        if this.settings.google_drive.folder_id.as_deref()
+                            != Some(report.folder_id.as_str())
+                        {
+                            this.settings.google_drive.folder_id = Some(report.folder_id.clone());
+                            this.save_settings(cx);
+                        }
+                        let pulled = report.pulled + report.deleted_local;
+                        let pushed = report.pushed + report.deleted_remote;
+                        let summary = if report.conflicts > 0 {
+                            format!(
+                                "Synced ({} conflict{})",
+                                report.conflicts,
+                                plural(report.conflicts)
+                            )
+                        } else if pulled > 0 || pushed > 0 {
+                            format!("Synced (↓{pulled} ↑{pushed})")
+                        } else {
+                            "Up to date".to_string()
+                        };
+                        this.drive_sync_status = DriveSyncStatus::Synced(summary);
+                        this.sync_external_changes(window, cx);
+                    }
+                    Err(err) => {
+                        this.drive_sync_status = DriveSyncStatus::Error(err.to_string());
+                        cx.notify();
+                    }
+                }
+                if std::mem::take(&mut this.drive_sync_pending)
+                    && this.settings.google_drive.enabled
+                {
+                    this.trigger_drive_sync(window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn start_drive_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings.google_drive.enabled {
+            self.drive_poll_task = None;
+            return;
+        }
+        self.drive_poll_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let background = cx.background_executor().clone();
+            let interval = Duration::from_secs(45);
+            loop {
+                background.timer(interval).await;
+                let keep_going = cx
+                    .update(|window, cx| {
+                        let active = window.is_window_active();
+                        this.update(cx, |this, cx| {
+                            if !this.settings.google_drive.enabled {
+                                return false;
+                            }
+                            if active {
+                                this.trigger_drive_sync(window, cx);
+                            }
+                            true
+                        })
+                        .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn is_in_drive_mount(&self, path: &Path) -> bool {
+        self.settings.google_drive.enabled
+            && self
+                .settings
+                .google_drive
+                .effective_mirror_dir()
+                .is_some_and(|dir| path.starts_with(&dir))
+    }
+
+    fn is_folder_in_drive_mount(&self, folder: &str) -> bool {
+        self.settings.google_drive.enabled
+            && !folder.is_empty()
+            && folder.split('/').next().is_some_and(|first| {
+                if cfg!(windows) {
+                    first.eq_ignore_ascii_case(&self.settings.google_drive.folder_name)
+                } else {
+                    first == self.settings.google_drive.folder_name
+                }
+            })
+    }
+
+    fn schedule_drive_push(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.google_drive.enabled {
+            return;
+        }
+        let window_handle = self.window_handle;
+        self.drive_debounce_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                this.update(cx, |this, cx| this.trigger_drive_sync(window, cx))
+                    .ok();
+            });
+        }));
+    }
+
+    pub(crate) fn request_disconnect_google_drive(&mut self, cx: &mut Context<Self>) {
+        self.drive_disconnect_confirm = true;
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_disconnect_google_drive(&mut self, cx: &mut Context<Self>) {
+        self.drive_disconnect_confirm = false;
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_disconnect_google_drive(
+        &mut self,
+        remove_local_mirror: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.flush_save(cx) {
+            return;
+        }
+        self.drive_disconnect_confirm = false;
+        self.drive_poll_task = None;
+        self.drive_debounce_task = None;
+        self.drive_pending_client = None;
+        self.drive_sync_pending = false;
+
+        if let Some(creds_path) = settings::drive_credentials_path()
+            && let Err(err) = notes::drive_auth::delete_credentials(&creds_path)
+        {
+            self.fail("Could not delete Drive credentials", err, cx);
+        }
+
+        let mirror_dir = self.settings.google_drive.effective_mirror_dir();
+        self.settings.google_drive.enabled = false;
+        self.settings.google_drive.folder_id = None;
+        self.settings.google_drive.account_email = None;
+        self.save_settings(cx);
+
+        self.vault_watcher = None;
+
+        if remove_local_mirror
+            && let Some(dir) = &mirror_dir
+            && !paths_overlap(dir, &self.store.root)
+            && self
+                .settings
+                .synced_folder
+                .as_deref()
+                .is_none_or(|synced| !paths_overlap(dir, synced))
+            && dir.exists()
+            && let Err(err) = std::fs::remove_dir_all(dir)
+        {
+            self.fail("Could not delete Google Drive local mirror", err, cx);
+        }
+
+        self.store.mounts = configured_mounts(&self.settings);
+        self.store.sync_from_disk();
+        self.available_mounts = Self::compute_available_mounts(&self.store);
+        self.reconcile_current_note(window, cx, true);
+        self.reload_task = None;
+        self.reload_pending = false;
+        self.start_vault_watcher(window, cx);
+        self.drive_sync_status = DriveSyncStatus::Idle;
         self.refresh_after_sync(cx);
     }
 
@@ -989,6 +1573,9 @@ impl NotesApp {
         self.dirty = false;
         self.clear_status(cx);
         self.refresh_after_sync(cx);
+        if self.is_in_drive_mount(&path) {
+            self.schedule_drive_push(cx);
+        }
         true
     }
 
@@ -1010,6 +1597,9 @@ impl NotesApp {
         }
         match self.store.rename(&path, &new) {
             Ok(new_path) => {
+                if self.is_in_drive_mount(&path) || self.is_in_drive_mount(&new_path) {
+                    self.schedule_drive_push(cx);
+                }
                 self.current = Some(new_path);
                 self.reconcile_current_note(window, cx, true);
                 self.clear_status(cx);
@@ -1037,6 +1627,9 @@ impl NotesApp {
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         match self.store.create(&folder, "Untitled") {
             Ok(path) => {
+                if self.is_in_drive_mount(&path) {
+                    self.schedule_drive_push(cx);
+                }
                 self.refresh(cx);
                 self.open_note(path, window, cx);
                 self.title.update(cx, |s, cx| {
@@ -1052,6 +1645,9 @@ impl NotesApp {
         let is_current = self.current.as_ref() == Some(&path);
         match self.store.delete(&path) {
             Ok(()) => {
+                if self.is_in_drive_mount(&path) {
+                    self.schedule_drive_push(cx);
+                }
                 if is_current {
                     self.dirty = false;
                     self.close_note(window, cx);
@@ -1087,6 +1683,9 @@ impl NotesApp {
         }
         match self.store.move_note(&path, &folder) {
             Ok(new_path) if new_path != path => {
+                if self.is_in_drive_mount(&path) || self.is_in_drive_mount(&new_path) {
+                    self.schedule_drive_push(cx);
+                }
                 if self.current.as_ref() == Some(&path) {
                     // A name clash can change the title.
                     if let Some(i) = self.store.index_of(&new_path) {
@@ -1110,6 +1709,9 @@ impl NotesApp {
         }
         match self.store.copy_note(&path, &folder) {
             Ok(copy) => {
+                if self.is_in_drive_mount(&copy) {
+                    self.schedule_drive_push(cx);
+                }
                 let name = copy.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                 self.set_status(format!("Copied as \"{name}\" in {}", folder_label(&folder)), cx);
             }
@@ -1176,7 +1778,12 @@ impl NotesApp {
             return;
         }
         match self.store.rename_folder(&folder, &name) {
-            Ok(new) => self.folder_moved(&folder, &new, window, cx),
+            Ok(new) => {
+                if self.is_folder_in_drive_mount(&folder) || self.is_folder_in_drive_mount(&new) {
+                    self.schedule_drive_push(cx);
+                }
+                self.folder_moved(&folder, &new, window, cx);
+            }
             Err(e) => self.fail("Could not rename folder", e, cx),
         }
         self.refresh(cx);
@@ -1194,6 +1801,9 @@ impl NotesApp {
         }
         match self.store.move_folder(&folder, &into) {
             Ok(new) if new != folder => {
+                if self.is_folder_in_drive_mount(&folder) || self.is_folder_in_drive_mount(&new) {
+                    self.schedule_drive_push(cx);
+                }
                 self.folder_moved(&folder, &new, window, cx);
                 self.set_status(format!("Moved folder to {}", folder_label(&into)), cx);
             }
@@ -1211,6 +1821,9 @@ impl NotesApp {
         let holds_current = self.current.as_ref().is_some_and(|p| p.starts_with(&inside));
         match self.store.delete_folder(&folder) {
             Ok(()) => {
+                if self.is_folder_in_drive_mount(&folder) {
+                    self.schedule_drive_push(cx);
+                }
                 if holds_current {
                     self.close_note(window, cx);
                 }
@@ -1258,6 +1871,11 @@ impl NotesApp {
     ) {
         match self.store.import(&files, &folder) {
             Ok((notes, skipped)) => {
+                if notes.iter().any(|p| self.is_in_drive_mount(p))
+                    || self.is_folder_in_drive_mount(&folder)
+                {
+                    self.schedule_drive_push(cx);
+                }
                 let mut status = format!("Imported {} note{}", notes.len(), plural(notes.len()));
                 if skipped > 0 {
                     status.push_str(&format!(
@@ -1438,6 +2056,9 @@ impl NotesApp {
                 };
                 match self.store.create_folder(&folder) {
                     Ok(()) => {
+                        if self.is_folder_in_drive_mount(&folder) {
+                            self.schedule_drive_push(cx);
+                        }
                         self.refresh(cx);
                         let made = folder.trim_matches('/').replace('\\', "/");
                         if self.folders.contains(&made) {
@@ -1535,8 +2156,41 @@ impl NotesApp {
         }
     }
 
+    fn on_drive_folder_event(
+        &mut self,
+        _: &Entity<InputState>,
+        ev: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.google_drive.enabled {
+            return;
+        }
+        match ev {
+            InputEvent::Change => {
+                let raw = self.drive_folder_input.read(cx).value().to_string();
+                let trimmed = raw.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.contains(['/', '\\'])
+                    && self.settings.google_drive.folder_name != trimmed
+                {
+                    self.settings.google_drive.folder_name = trimmed.to_string();
+                    self.settings.google_drive.folder_id = None;
+                    self.save_settings(cx);
+                    cx.notify();
+                }
+            }
+            InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                self.sync_drive_folder_name_from_input(window, cx);
+            }
+            _ => {}
+        }
+    }
+
     fn start_vault_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (watcher, changes) = match VaultWatcher::new(&self.store.root, self.store.active_synced_root()) {
+        let active_mounts = self.store.active_mounts();
+        let active_paths: Vec<&Path> = active_mounts.iter().map(|m| m.path.as_path()).collect();
+        let (watcher, changes) = match VaultWatcher::new(&self.store.root, &active_paths) {
             Ok(watch) => watch,
             Err(err) => {
                 self.set_status(format!("Could not watch the notes folder: {err}"), cx);
@@ -1569,13 +2223,20 @@ impl NotesApp {
     /// Save when the window loses focus; pick up outside edits when it regains it.
     fn on_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.is_window_active() {
-            if self.synced_available
-                && !self.vault_watcher.as_ref().is_some_and(|(_, w)| w.watching_synced())
-            {
+            let unwatched = self.store.active_mounts().into_iter().any(|m| {
+                !self
+                    .vault_watcher
+                    .as_ref()
+                    .is_some_and(|(_, w)| w.watching_mount(&m.path))
+            });
+            if unwatched {
                 self.vault_watcher = None;
                 self.start_vault_watcher(window, cx);
             } else {
                 self.sync_external_changes(window, cx);
+            }
+            if self.settings.google_drive.enabled {
+                self.trigger_drive_sync(window, cx);
             }
         } else {
             self.flush_save(cx);
@@ -1588,22 +2249,22 @@ impl NotesApp {
             return;
         }
         let root = self.store.root.clone();
-        let synced_folder = self.store.synced_folder.clone();
-        let mut disk = Store { root, synced_folder, notes: Vec::new() };
+        let mounts = self.store.mounts.clone();
+        let mut disk = Store { root, mounts, notes: Vec::new() };
         self.reload_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let (disk, folders, synced_available) = cx.background_executor().spawn(async move {
+            let (disk, folders, available_mounts) = cx.background_executor().spawn(async move {
                 disk.sync_from_disk();
                 let folders = disk.folders();
-                let synced_available = disk.active_synced_root().is_some();
-                (disk, folders, synced_available)
+                let available_mounts = Self::compute_available_mounts(&disk);
+                (disk, folders, available_mounts)
             }).await;
             this.update_in(cx, |this, window, cx| {
                 this.reload_task = None;
                 if std::mem::take(&mut this.reload_pending) {
                     this.sync_external_changes(window, cx);
-                } else if this.store.root == disk.root && this.store.synced_folder == disk.synced_folder {
-                    let availability_changed = this.synced_available != synced_available;
-                    this.synced_available = synced_available;
+                } else if this.store.root == disk.root && this.store.mounts == disk.mounts {
+                    let availability_changed = this.available_mounts != available_mounts;
+                    this.available_mounts = available_mounts;
                     let changed = this.store.apply_disk_snapshot(disk.notes);
                     let current_changed = this.reconcile_current_note(window, cx, false);
                     if availability_changed || changed || current_changed || this.folders != folders {
@@ -1712,7 +2373,12 @@ impl NotesApp {
             }
         });
         match result {
-            Ok(()) => self.reload_conflicted_note(window, cx),
+            Ok(()) => {
+                if self.is_in_drive_mount(&path) {
+                    self.schedule_drive_push(cx);
+                }
+                self.reload_conflicted_note(window, cx);
+            }
             Err(err) => {
                 self.fail("Could not overwrite note", err, cx);
                 self.refresh_after_sync(cx);
@@ -1725,15 +2391,16 @@ impl NotesApp {
         let (title, ext, folder) = self.conflict_note_parts(&path);
         let title = format!("{title} (conflict)");
         let text = self.editor.read(cx).value().to_string();
-        let from_synced = self
+        let save_locally = self
             .store
-            .synced_folder
-            .as_deref()
-            .is_some_and(|root| path.starts_with(root));
-        let save_locally = from_synced && self.store.active_synced_root().is_none();
+            .mount_for_path(&path)
+            .is_some_and(|mount| !self.store.is_mount_available(&mount.path));
         let folder = if save_locally { "" } else { &folder };
         match self.store.create_with_content(folder, &title, ext, &text) {
             Ok(copy) => {
+                if self.is_in_drive_mount(&copy) {
+                    self.schedule_drive_push(cx);
+                }
                 self.reload_conflicted_note(window, cx);
                 let name = copy.file_name().unwrap_or_default().to_string_lossy();
                 let message = if save_locally {
@@ -1762,6 +2429,9 @@ impl NotesApp {
         self.update_checkbox_note(&target.path, window, cx);
         match result {
             Ok(()) => {
+                if self.is_in_drive_mount(&target.path) {
+                    self.schedule_drive_push(cx);
+                }
                 self.clear_status(cx);
                 true
             }
@@ -1920,16 +2590,22 @@ impl NotesApp {
         );
         rows = rows.child(Self::drop_target(all, String::new(), cx));
         rows = rows.child(header("FOLDERS"));
-        if let Some(name) = self.store.synced_name().filter(|_| !self.synced_available) {
-            rows = rows.child(
-                h_flex().px_3().h(px(32.)).gap_2().text_color(muted)
-                    .child("☁")
-                    .child(div().flex_1().min_w_0().truncate().child(name.to_string()))
-                    .child(div().text_xs().child("Unavailable")),
-            );
+        for mount in &self.store.mounts {
+            if !self.available_mounts.contains(&mount.path) {
+                rows = rows.child(
+                    h_flex()
+                        .px_3()
+                        .h(px(32.))
+                        .gap_2()
+                        .text_color(muted)
+                        .child("☁")
+                        .child(div().flex_1().min_w_0().truncate().child(mount.name.clone()))
+                        .child(div().text_xs().child("Unavailable")),
+                );
+            }
         }
         for (i, folder) in self.folders.iter().enumerate() {
-            let synced = self.synced_available && self.store.synced_name() == Some(folder.as_str());
+            let synced = self.store.is_active_mount_name(folder);
             let depth = folder.matches('/').count();
             let name = folder.rsplit('/').next().unwrap_or(folder).to_string();
             let filter = Filter::Folder(folder.clone());
@@ -2764,6 +3440,142 @@ fn tray_folder_name(root: &Path, key: &str) -> Option<String> {
     })
 }
 
+fn configured_mounts(settings: &Settings) -> Vec<SyncMount> {
+    let mut mounts = Vec::new();
+    if let Some(mount) = settings.synced_folder.clone().and_then(SyncMount::from_path) {
+        mounts.push(mount);
+    }
+    if settings.google_drive.enabled
+        && let Some(mirror_dir) = settings.google_drive.effective_mirror_dir()
+    {
+        mounts.push(SyncMount::new(
+            settings.google_drive.folder_name.clone(),
+            mirror_dir,
+        ));
+    }
+    mounts
+}
+
+fn open_browser_url(url: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()?;
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn()?;
+    }
+    Ok(())
+}
+
+fn normalized_path_identity(path: &Path) -> std::io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let canonical = match path.canonicalize() {
+        Ok(p) => p,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => normalized_path_identity(parent)?.join(name),
+                _ => path,
+            }
+        }
+        Err(err) => return Err(err),
+    };
+    #[cfg(windows)]
+    let canonical = PathBuf::from(canonical.to_string_lossy().to_lowercase());
+    Ok(canonical)
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let Ok(id_a) = normalized_path_identity(a) else {
+        return false;
+    };
+    let Ok(id_b) = normalized_path_identity(b) else {
+        return false;
+    };
+    id_a.starts_with(&id_b) || id_b.starts_with(&id_a)
+}
+
+fn validate_drive_mount_candidate(
+    root: &Path,
+    synced_folder: Option<&PathBuf>,
+    folder_name: &str,
+    mirror_dir: &Path,
+    allow_missing_mirror: bool,
+) -> std::io::Result<()> {
+    let other_mounts: Vec<SyncMount> = synced_folder
+        .cloned()
+        .and_then(SyncMount::from_path)
+        .into_iter()
+        .collect();
+    let candidate = SyncMount::new(folder_name, mirror_dir.to_path_buf());
+    match Store::validate_mount(root, &other_mounts, &candidate) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if allow_missing_mirror
+                && err.kind() == std::io::ErrorKind::NotFound
+                && !mirror_dir.exists() =>
+        {
+            if candidate.name.is_empty()
+                || candidate.name.starts_with('.')
+                || candidate.name.ends_with([' ', '.'])
+                || candidate
+                    .name
+                    .contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+                || candidate.name.chars().any(char::is_control)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Invalid Google Drive folder name.",
+                ));
+            }
+            for entry in std::fs::read_dir(root)? {
+                let entry = entry?;
+                let existing = entry.file_name().to_string_lossy().into_owned();
+                let matches = if cfg!(windows) {
+                    existing.eq_ignore_ascii_case(&candidate.name)
+                } else {
+                    existing == candidate.name
+                };
+                if matches {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "A local item already uses the synced folder's name.",
+                    ));
+                }
+            }
+            for other in &other_mounts {
+                let matches = if cfg!(windows) {
+                    other.name.eq_ignore_ascii_case(&candidate.name)
+                } else {
+                    other.name == candidate.name
+                };
+                if matches {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Another synced folder already uses that name.",
+                    ));
+                }
+                if paths_overlap(mirror_dir, &other.path) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Synced folders cannot overlap each other.",
+                    ));
+                }
+            }
+            if paths_overlap(mirror_dir, root) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "The synced folder and local notes folder must be separate.",
+                ));
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn effective_tray(settings: TraySettings, no_tray: bool) -> bool {
     settings.tray_enabled && !no_tray
 }
@@ -2807,7 +3619,7 @@ fn main() {
     let folder_name = tray_folder_name(&root, &key);
     let (tray, commands) = tray::start(key, folder_name.as_deref(), settings.tray, icon_visible)
         .expect("failed to start the Windows tray and instance handler");
-    let store = Store::open_with_sync(root.clone(), settings.synced_folder.clone())
+    let store = Store::open_with_mounts(root.clone(), configured_mounts(&settings))
         .unwrap_or_else(|e| panic!("cannot open notes folder {}: {e}", root.display()));
 
     // The bundled icon set is needed by the editor's find/replace panel.

@@ -17,6 +17,7 @@ pub const DEFAULT_FONT_SIZE: u16 = 14;
 pub const DEFAULT_AUTOSAVE_MS: u64 = 600;
 pub const AUTOSAVE_PRESETS_MS: &[u64] = &[300, 600, 1000, 2000];
 pub const MAX_BINDINGS_PER_ACTION: usize = 2;
+pub const DEFAULT_DRIVE_FOLDER_NAME: &str = "gpui-notes";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -189,9 +190,44 @@ impl Default for EditorSettings {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct GoogleDriveSettings {
+    pub enabled: bool,
+    pub folder_name: String,
+    pub folder_id: Option<String>,
+    pub account_email: Option<String>,
+    pub mirror_dir: Option<PathBuf>,
+}
+
+impl Default for GoogleDriveSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            folder_name: DEFAULT_DRIVE_FOLDER_NAME.to_string(),
+            folder_id: None,
+            account_email: None,
+            mirror_dir: None,
+        }
+    }
+}
+
+impl GoogleDriveSettings {
+    /// Returns the configured mirror folder or falls back to `<config_dir>/drive-sync/<folder_name>`.
+    pub fn effective_mirror_dir(&self) -> Option<PathBuf> {
+        self.mirror_dir
+            .as_ref()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .cloned()
+            .or_else(|| default_drive_mirror_dir(&self.folder_name))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub version: u32,
     pub synced_folder: Option<PathBuf>,
+    #[serde(default)]
+    pub google_drive: GoogleDriveSettings,
     pub general: GeneralSettings,
     pub appearance: AppearanceSettings,
     pub editor: EditorSettings,
@@ -206,6 +242,7 @@ impl Default for Settings {
         Self {
             version: SETTINGS_VERSION,
             synced_folder: None,
+            google_drive: GoogleDriveSettings::default(),
             general: GeneralSettings::default(),
             appearance: AppearanceSettings::default(),
             editor: EditorSettings::default(),
@@ -225,6 +262,15 @@ impl Settings {
         {
             self.general.notes_dir = None;
         }
+        self.google_drive.folder_name = sanitize_drive_folder_name(&self.google_drive.folder_name);
+        if let Some(dir) = &self.google_drive.mirror_dir
+            && dir.as_os_str().is_empty()
+        {
+            self.google_drive.mirror_dir = None;
+        }
+        self.google_drive.folder_id = clean_optional_string(self.google_drive.folder_id.take());
+        self.google_drive.account_email =
+            clean_optional_string(self.google_drive.account_email.take());
         for bindings in self.shortcuts.values_mut() {
             let mut clean = Vec::new();
             for b in bindings.drain(..) {
@@ -251,6 +297,21 @@ impl Settings {
     }
 }
 
+fn sanitize_drive_folder_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.contains(['/', '\\']) {
+        DEFAULT_DRIVE_FOLDER_NAME.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn clean_optional_string(value: Option<String>) -> Option<String> {
+    value
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
 pub fn default_notes_dir() -> PathBuf {
     let home = std::env::var_os("USERPROFILE").unwrap_or_default();
     PathBuf::from(home).join("Documents").join("Notes")
@@ -263,6 +324,21 @@ pub fn config_path() -> Option<PathBuf> {
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()))?;
     Some(PathBuf::from(base).join("Notes").join("settings.json"))
+}
+
+/// Encrypted BYOK Google Drive credentials and OAuth tokens alongside `settings.json`.
+pub fn drive_credentials_path() -> Option<PathBuf> {
+    Some(config_path()?.parent()?.join("drive-credentials.dat"))
+}
+
+/// Default local mirror folder for Google Drive sync: `<config_dir>\drive-sync\<folder_name>`.
+pub fn default_drive_mirror_dir(folder_name: &str) -> Option<PathBuf> {
+    Some(
+        config_path()?
+            .parent()?
+            .join("drive-sync")
+            .join(sanitize_drive_folder_name(folder_name)),
+    )
 }
 
 pub struct LoadOutcome {
@@ -536,5 +612,103 @@ mod tests {
         assert!(warning.is_some());
         assert_eq!(loaded, Settings::default());
         assert_eq!(fs::read_to_string(&path).unwrap(), "{ invalid json");
+    }
+
+    #[test]
+    fn google_drive_defaults_and_backward_compat() {
+        let defaults = GoogleDriveSettings::default();
+        assert!(!defaults.enabled);
+        assert_eq!(defaults.folder_name, DEFAULT_DRIVE_FOLDER_NAME);
+        assert_eq!(defaults.folder_id, None);
+        assert_eq!(defaults.account_email, None);
+        assert_eq!(defaults.mirror_dir, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{
+                "version": 1,
+                "synced_folder": "D:\\Synced",
+                "appearance": { "theme": "dark" }
+            }"#,
+        )
+        .unwrap();
+
+        let (loaded, warning) = load_from(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded.google_drive, GoogleDriveSettings::default());
+        assert_eq!(loaded.synced_folder, Some(PathBuf::from(r"D:\Synced")));
+
+        fs::write(
+            &path,
+            r#"{ "google_drive": { "enabled": true, "account_email": "user@example.com" } }"#,
+        )
+        .unwrap();
+        let (partial, warning) = load_from(&path);
+        assert!(warning.is_none());
+        assert!(partial.google_drive.enabled);
+        assert_eq!(partial.google_drive.folder_name, DEFAULT_DRIVE_FOLDER_NAME);
+        assert_eq!(
+            partial.google_drive.account_email.as_deref(),
+            Some("user@example.com")
+        );
+        assert_eq!(partial.google_drive.folder_id, None);
+        assert_eq!(partial.google_drive.mirror_dir, None);
+    }
+
+    #[test]
+    fn google_drive_sanitize_and_paths() {
+        let mut settings = Settings::default();
+        settings.google_drive.enabled = true;
+        settings.google_drive.folder_name = "  Work Notes  ".into();
+        settings.google_drive.folder_id = Some("  abc123  ".into());
+        settings.google_drive.account_email = Some("  me@example.com ".into());
+        settings.google_drive.mirror_dir = Some(PathBuf::from(r"D:\DriveMirror"));
+        settings.sanitize();
+
+        assert_eq!(settings.google_drive.folder_name, "Work Notes");
+        assert_eq!(settings.google_drive.folder_id.as_deref(), Some("abc123"));
+        assert_eq!(
+            settings.google_drive.account_email.as_deref(),
+            Some("me@example.com")
+        );
+        assert_eq!(
+            settings.google_drive.effective_mirror_dir(),
+            Some(PathBuf::from(r"D:\DriveMirror"))
+        );
+
+        for bad_name in ["", "   ", "a/b", r"a\b"] {
+            settings.google_drive.folder_name = bad_name.into();
+            settings.google_drive.folder_id = Some("   ".into());
+            settings.google_drive.account_email = Some(String::new());
+            settings.google_drive.mirror_dir = Some(PathBuf::new());
+            settings.sanitize();
+
+            assert_eq!(settings.google_drive.folder_name, DEFAULT_DRIVE_FOLDER_NAME);
+            assert_eq!(settings.google_drive.folder_id, None);
+            assert_eq!(settings.google_drive.account_email, None);
+            assert_eq!(settings.google_drive.mirror_dir, None);
+        }
+
+        if let Some(cfg) = config_path() {
+            let config_dir = cfg.parent().unwrap();
+            assert_eq!(
+                drive_credentials_path(),
+                Some(config_dir.join("drive-credentials.dat"))
+            );
+            assert_eq!(
+                default_drive_mirror_dir("Work Notes"),
+                Some(config_dir.join("drive-sync").join("Work Notes"))
+            );
+            assert_eq!(
+                default_drive_mirror_dir("bad/name"),
+                Some(config_dir.join("drive-sync").join(DEFAULT_DRIVE_FOLDER_NAME))
+            );
+            assert_eq!(
+                settings.google_drive.effective_mirror_dir(),
+                Some(config_dir.join("drive-sync").join(DEFAULT_DRIVE_FOLDER_NAME))
+            );
+        }
     }
 }
