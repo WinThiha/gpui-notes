@@ -23,7 +23,8 @@ const FILE_FIELDS: &str = "id,name,parents,mimeType,trashed,md5Checksum,modified
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RETRY_ATTEMPTS: usize = 4;
-const CREATE_ID_PROPERTY: &str = "gpuiNotesCreateId";
+const MAX_CONFLICT_FILENAME_BYTES: usize = 200;
+const MAX_CONFLICT_ATTEMPTS: u32 = 1000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteItem {
@@ -152,16 +153,13 @@ impl HttpDriveApi {
         Err(io::Error::other("Exhausted Google Drive API retries"))
     }
 
-    fn execute_idempotent_create<F, P, L, T>(
+    fn execute_idempotent_create<F>(
         &self,
+        generated_id: &str,
         mut make_request: F,
-        parse_response: P,
-        mut lookup_existing: L,
-    ) -> io::Result<T>
+    ) -> io::Result<RemoteItem>
     where
         F: FnMut() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-        P: Fn(&[u8]) -> io::Result<T>,
-        L: FnMut() -> io::Result<Option<T>>,
     {
         let mut backoff = self.retry_base_delay;
         for attempt in 0..MAX_RETRY_ATTEMPTS {
@@ -183,7 +181,12 @@ impl HttpDriveApi {
                         .map_err(map_ureq_error)?;
 
                     if (200..300).contains(&status) {
-                        return parse_response(&body);
+                        let created: DriveFileJson = parse_json(&body)?;
+                        return Ok(created.into_remote_item());
+                    }
+
+                    if status == 409 || is_already_exists_body(&body) {
+                        return self.get_file_metadata(generated_id);
                     }
 
                     let is_retryable = status == 429
@@ -194,12 +197,9 @@ impl HttpDriveApi {
                         if attempt + 1 < MAX_RETRY_ATTEMPTS {
                             thread::sleep(retry_after.unwrap_or(backoff));
                             backoff = (backoff * 2).min(Duration::from_secs(10));
-                            if let Some(existing) = lookup_existing()? {
-                                return Ok(existing);
-                            }
                             continue;
                         }
-                        if let Some(existing) = lookup_existing()? {
+                        if let Ok(existing) = self.get_file_metadata(generated_id) {
                             return Ok(existing);
                         }
                     }
@@ -211,12 +211,9 @@ impl HttpDriveApi {
                         if attempt + 1 < MAX_RETRY_ATTEMPTS {
                             thread::sleep(backoff);
                             backoff = (backoff * 2).min(Duration::from_secs(10));
-                            if let Some(existing) = lookup_existing()? {
-                                return Ok(existing);
-                            }
                             continue;
                         }
-                        if let Some(existing) = lookup_existing()? {
+                        if let Ok(existing) = self.get_file_metadata(generated_id) {
                             return Ok(existing);
                         }
                     }
@@ -227,30 +224,40 @@ impl HttpDriveApi {
         Err(io::Error::other("Exhausted Google Drive API retries"))
     }
 
-    fn find_by_create_id(&self, parent_id: &str, create_id: &str) -> io::Result<Option<RemoteItem>> {
-        let escaped_parent = escape_drive_query(parent_id);
-        let escaped_id = escape_drive_query(create_id);
-        let query = format!(
-            "'{escaped_parent}' in parents and appProperties has {{ key='{CREATE_ID_PROPERTY}' and value='{escaped_id}' }} and trashed = false"
-        );
-        let list_url = format!("{}/files", self.api_base);
-        let list_fields = format!("files({FILE_FIELDS})");
+    fn generate_drive_id(&self) -> io::Result<String> {
+        let url = format!("{}/files/generateIds", self.api_base);
         let (_, body) = self.execute_with_retry(|| {
             self.agent
-                .get(&list_url)
+                .get(&url)
                 .header("Authorization", &self.auth_header())
-                .query("q", &query)
-                .query("fields", &list_fields)
-                .query("pageSize", "10")
-                .query("spaces", "drive")
+                .query("count", "1")
+                .query("space", "drive")
                 .call()
         })?;
-        let parsed: DriveFileListJson = parse_json(&body)?;
-        Ok(parsed
-            .files
+        let parsed: GenerateIdsJson = parse_json(&body)?;
+        parsed
+            .ids
             .into_iter()
-            .find(|f| !f.trashed)
-            .map(DriveFileJson::into_remote_item))
+            .find(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Google Drive generateIds returned no file ID",
+                )
+            })
+    }
+
+    fn get_file_metadata(&self, file_id: &str) -> io::Result<RemoteItem> {
+        let url = format!("{}/files/{}", self.api_base, url_encode_segment(file_id));
+        let (_, body) = self.execute_with_retry(|| {
+            self.agent
+                .get(&url)
+                .header("Authorization", &self.auth_header())
+                .query("fields", FILE_FIELDS)
+                .call()
+        })?;
+        let item: DriveFileJson = parse_json(&body)?;
+        Ok(item.into_remote_item())
     }
 }
 
@@ -300,31 +307,22 @@ impl DriveApi for HttpDriveApi {
             return Ok(existing.id);
         }
 
+        let generated_id = self.generate_drive_id()?;
         let create_url = format!("{}/files", self.api_base);
-        let create_id = random_hex_id()?;
         let payload = serde_json::json!({
+            "id": generated_id,
             "name": name,
             "mimeType": FOLDER_MIME_TYPE,
-            "appProperties": {
-                CREATE_ID_PROPERTY: create_id,
-            },
         });
         let payload_bytes = serde_json::to_vec(&payload).map_err(io::Error::other)?;
-        let created = self.execute_idempotent_create(
-            || {
-                self.agent
-                    .post(&create_url)
-                    .header("Authorization", &self.auth_header())
-                    .header("Content-Type", "application/json; charset=UTF-8")
-                    .query("fields", FILE_FIELDS)
-                    .send(&payload_bytes)
-            },
-            |body| {
-                let created: DriveFileJson = parse_json(body)?;
-                Ok(created.into_remote_item())
-            },
-            || self.find_by_create_id("root", &create_id),
-        )?;
+        let created = self.execute_idempotent_create(&generated_id, || {
+            self.agent
+                .post(&create_url)
+                .header("Authorization", &self.auth_header())
+                .header("Content-Type", "application/json; charset=UTF-8")
+                .query("fields", FILE_FIELDS)
+                .send(&payload_bytes)
+        })?;
         Ok(created.id)
     }
 
@@ -445,43 +443,32 @@ impl DriveApi for HttpDriveApi {
     }
 
     fn create_folder(&self, parent_id: &str, name: &str) -> io::Result<RemoteItem> {
+        let generated_id = self.generate_drive_id()?;
         let url = format!("{}/files", self.api_base);
-        let create_id = random_hex_id()?;
         let payload = serde_json::json!({
+            "id": generated_id,
             "name": name,
             "mimeType": FOLDER_MIME_TYPE,
             "parents": [parent_id],
-            "appProperties": {
-                CREATE_ID_PROPERTY: create_id,
-            },
         });
         let payload_bytes = serde_json::to_vec(&payload).map_err(io::Error::other)?;
-        self.execute_idempotent_create(
-            || {
-                self.agent
-                    .post(&url)
-                    .header("Authorization", &self.auth_header())
-                    .header("Content-Type", "application/json; charset=UTF-8")
-                    .query("fields", FILE_FIELDS)
-                    .send(&payload_bytes)
-            },
-            |body| {
-                let created: DriveFileJson = parse_json(body)?;
-                Ok(created.into_remote_item())
-            },
-            || self.find_by_create_id(parent_id, &create_id),
-        )
+        self.execute_idempotent_create(&generated_id, || {
+            self.agent
+                .post(&url)
+                .header("Authorization", &self.auth_header())
+                .header("Content-Type", "application/json; charset=UTF-8")
+                .query("fields", FILE_FIELDS)
+                .send(&payload_bytes)
+        })
     }
 
     fn create_file(&self, parent_id: &str, name: &str, content: &[u8]) -> io::Result<RemoteItem> {
+        let generated_id = self.generate_drive_id()?;
         let boundary = random_boundary()?;
-        let create_id = random_hex_id()?;
         let metadata = serde_json::json!({
+            "id": generated_id,
             "name": name,
             "parents": [parent_id],
-            "appProperties": {
-                CREATE_ID_PROPERTY: create_id,
-            },
         });
         let metadata_json = serde_json::to_string(&metadata).map_err(io::Error::other)?;
         let content_type = note_mime_type(name);
@@ -496,32 +483,15 @@ impl DriveApi for HttpDriveApi {
 
         let header_ct = format!("multipart/related; boundary={boundary}");
         let url = format!("{}/files", self.upload_base);
-        self.execute_idempotent_create(
-            || {
-                self.agent
-                    .post(&url)
-                    .header("Authorization", &self.auth_header())
-                    .header("Content-Type", &header_ct)
-                    .query("uploadType", "multipart")
-                    .query("fields", FILE_FIELDS)
-                    .send(&multipart)
-            },
-            |body| {
-                let created: DriveFileJson = parse_json(body)?;
-                Ok(created.into_remote_item())
-            },
-            || {
-                let Some(existing) = self.find_by_create_id(parent_id, &create_id)? else {
-                    return Ok(None);
-                };
-                if existing.md5_checksum.is_some()
-                    && self.download_file(&existing.id).is_ok_and(|bytes| bytes == content)
-                {
-                    return Ok(Some(existing));
-                }
-                Ok(Some(self.update_file(&existing.id, content)?))
-            },
-        )
+        self.execute_idempotent_create(&generated_id, || {
+            self.agent
+                .post(&url)
+                .header("Authorization", &self.auth_header())
+                .header("Content-Type", &header_ct)
+                .query("uploadType", "multipart")
+                .query("fields", FILE_FIELDS)
+                .send(&multipart)
+        })
     }
 
     fn update_file(&self, file_id: &str, content: &[u8]) -> io::Result<RemoteItem> {
@@ -598,6 +568,12 @@ struct DriveFileListJson {
 #[serde(rename_all = "camelCase")]
 struct StartPageTokenJson {
     start_page_token: String,
+}
+
+#[derive(Deserialize)]
+struct GenerateIdsJson {
+    #[serde(default)]
+    ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -968,9 +944,11 @@ pub fn sync_once_with_options(
         match (prev, local, remote_event) {
             // Previously synced file: deleted locally, unchanged on remote -> trash remote.
             (Some(entry), None, None) => {
-                api.trash_file(&entry.remote_id)?;
-                state.files.remove(&rel_path);
-                report.deleted_remote += 1;
+                if is_confirmed_local_deletion(mirror_dir, &rel_path) {
+                    api.trash_file(&entry.remote_id)?;
+                    state.files.remove(&rel_path);
+                    report.deleted_remote += 1;
+                }
             }
             // Deleted on both sides -> drop state.
             (Some(_), None, Some(RemoteFileEvent::Trashed)) => {
@@ -979,9 +957,11 @@ pub fn sync_once_with_options(
             // Deleted locally, remote update event -> check whether it is our own upload echo.
             (Some(entry), None, Some(RemoteFileEvent::Updated(item))) => {
                 if !remote_metadata_changed(item, &entry) {
-                    api.trash_file(&entry.remote_id)?;
-                    state.files.remove(&rel_path);
-                    report.deleted_remote += 1;
+                    if is_confirmed_local_deletion(mirror_dir, &rel_path) {
+                        api.trash_file(&entry.remote_id)?;
+                        state.files.remove(&rel_path);
+                        report.deleted_remote += 1;
+                    }
                 } else {
                     let bytes = api.download_file(&item.id)?;
                     check_cancelled(cancel)?;
@@ -1233,6 +1213,7 @@ pub fn sync_once_with_options(
             !local_dirs.contains(*rel_dir)
                 && !newly_added_dirs.contains(*rel_dir)
                 && !has_tracked_descendant(&state.files, rel_dir)
+                && is_confirmed_local_deletion(mirror_dir, rel_dir)
         })
         .cloned()
         .collect();
@@ -1326,6 +1307,7 @@ fn apply_remote_folder_changes(
         .collect();
     moved_ids.sort_by_key(|id| new_id_to_rel[id].split('/').count());
 
+    let mut any_folder_moved = false;
     let mut staging_seq = 0usize;
     for id in moved_ids {
         check_cancelled(cancel)?;
@@ -1348,10 +1330,10 @@ fn apply_remote_folder_changes(
             let staging_name = loop {
                 let candidate = format!(".drive-sync-move-{staging_seq}");
                 staging_seq += 1;
-                if fs::symlink_metadata(mirror_dir.join(&candidate))
-                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                {
-                    break candidate;
+                match fs::symlink_metadata(mirror_dir.join(&candidate)) {
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break candidate,
+                    Err(e) => return Err(e),
                 }
             };
             let _lock = acquire_write_lock(vault_lock_root)?;
@@ -1378,6 +1360,13 @@ fn apply_remote_folder_changes(
             &mut current_id_to_rel,
         );
         current_id_to_rel.insert(id, target_rel);
+        any_folder_moved = true;
+    }
+
+    if any_folder_moved {
+        // Persist moved folder & file keys immediately while keeping the prior
+        // `start_page_token` until the full sync finishes, so retries do not replay swaps.
+        save_sync_state(mirror_dir, state)?;
     }
 
     let mut newly_added_pairs: Vec<(String, String)> = new_id_to_rel
@@ -1500,7 +1489,8 @@ fn apply_remote_pull_or_conflict(
                 None
             }
             Some(cur) => {
-                let conflict_rel = next_conflict_path(rel_path, local_files, &state.files, mirror_dir);
+                let conflict_rel =
+                    next_conflict_path(rel_path, local_files, &state.files, mirror_dir)?;
                 confined_atomic_write(mirror_dir, &conflict_rel, &cur.bytes)?;
                 confined_atomic_write(mirror_dir, rel_path, remote_bytes)?;
                 Some((conflict_rel, cur))
@@ -1538,12 +1528,23 @@ fn apply_remote_pull_or_conflict(
     Ok(())
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn next_conflict_path(
     rel_path: &str,
     local_files: &BTreeMap<String, LocalFile>,
     state_files: &BTreeMap<String, FileSyncState>,
     mirror_dir: &Path,
-) -> String {
+) -> io::Result<String> {
     let (dir, filename) = match rel_path.rsplit_once('/') {
         Some((d, f)) => (d, f),
         None => ("", rel_path),
@@ -1554,24 +1555,31 @@ fn next_conflict_path(
         .and_then(|s| s.to_str())
         .unwrap_or(filename);
     let ext = path.extension().and_then(|e| e.to_str());
+    let ext_part = ext.map(|e| format!(".{e}")).unwrap_or_default();
 
-    for idx in 1u32.. {
-        let candidate_name = match (idx, ext) {
-            (1, Some(ext)) => format!("{stem} (conflict).{ext}"),
-            (n, Some(ext)) => format!("{stem} (conflict {n}).{ext}"),
-            (1, None) => format!("{stem} (conflict)"),
-            (n, None) => format!("{stem} (conflict {n})"),
+    for idx in 1..=MAX_CONFLICT_ATTEMPTS {
+        let suffix = if idx == 1 {
+            " (conflict)".to_string()
+        } else {
+            format!(" (conflict {idx})")
         };
+        let max_stem_bytes = MAX_CONFLICT_FILENAME_BYTES.saturating_sub(suffix.len() + ext_part.len());
+        let truncated_stem = truncate_utf8(stem, max_stem_bytes);
+        let candidate_name = format!("{truncated_stem}{suffix}{ext_part}");
         let candidate_rel = join_rel_path(dir, &candidate_name);
-        if !local_files.contains_key(&candidate_rel)
-            && !state_files.contains_key(&candidate_rel)
-            && fs::symlink_metadata(mirror_dir.join(&candidate_rel))
-                .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
-        {
-            return candidate_rel;
+        if local_files.contains_key(&candidate_rel) || state_files.contains_key(&candidate_rel) {
+            continue;
+        }
+        match fs::symlink_metadata(mirror_dir.join(&candidate_rel)) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(candidate_rel),
+            Err(err) => return Err(err),
         }
     }
-    unreachable!("unbounded counter always finds a free conflict path")
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("Exhausted conflict filename attempts for {rel_path:?}"),
+    ))
 }
 
 fn remote_metadata_changed(item: &RemoteItem, entry: &FileSyncState) -> bool {
@@ -2209,11 +2217,18 @@ fn is_valid_note_name(name: &str) -> bool {
     )
 }
 
+fn is_confirmed_local_deletion(mirror_dir: &Path, rel_path: &str) -> bool {
+    matches!(
+        fs::symlink_metadata(mirror_dir.join(rel_path)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound
+    )
+}
+
 fn is_safe_segment(name: &str) -> bool {
     if name.is_empty()
         || name == "."
         || name == ".."
-        || name.starts_with(['.', ' '])
+        || name.starts_with('.')
         || name.ends_with(['.', ' '])
         || name.contains(['/', '\\', '\0', ':', '<', '>', '"', '|', '?', '*'])
         || name.chars().any(char::is_control)
@@ -2302,6 +2317,17 @@ fn is_rate_limit_body(body: &[u8]) -> bool {
                 Some("rateLimitExceeded" | "userRateLimitExceeded")
             )
         })
+    })
+}
+
+fn is_already_exists_body(body: &[u8]) -> bool {
+    let Ok(envelope) = serde_json::from_slice::<DriveErrorEnvelope>(body) else {
+        return false;
+    };
+    envelope.error.is_some_and(|err| {
+        err.errors
+            .iter()
+            .any(|r| r.reason.as_deref() == Some("alreadyExists"))
     })
 }
 
@@ -2870,7 +2896,6 @@ mod tests {
             ".",
             "..",
             ".hidden.md",
-            " leading-space.md",
             "trailing-space.md ",
             "trailing-dot.",
             "C:drive.md",
@@ -2893,7 +2918,13 @@ mod tests {
             );
         }
 
-        for safe_name in ["Note.md", "meeting (conflict).md", "Work-Q1_2026", "a.txt"] {
+        for safe_name in [
+            "Note.md",
+            " leading-space.md",
+            "meeting (conflict).md",
+            "Work-Q1_2026",
+            "a.txt",
+        ] {
             assert!(
                 is_safe_segment(safe_name),
                 "expected {safe_name:?} to be accepted"
@@ -3316,6 +3347,7 @@ mod tests {
                             let reason = match status {
                                 200 => "OK",
                                 404 => "Not Found",
+                                409 => "Conflict",
                                 503 => "Service Unavailable",
                                 _ => "Error",
                             };
@@ -3342,105 +3374,115 @@ mod tests {
     #[test]
     fn b7_http_create_folder_and_file_are_idempotent_across_retry_after_timeout() {
         use std::sync::Arc;
-        use std::sync::atomic::AtomicUsize;
 
         #[derive(Default)]
         struct ServerState {
-            folder_posts: usize,
-            file_posts: usize,
+            generate_id_calls: usize,
+            folder_post_ids: Vec<String>,
+            file_post_ids: Vec<String>,
+            patch_calls: usize,
             created_folder_id: Option<String>,
-            created_folder_create_id: Option<String>,
             created_file_id: Option<String>,
-            created_file_create_id: Option<String>,
             created_file_content: Vec<u8>,
+            collaborator_edited: bool,
+        }
+
+        fn extract_multipart_json_id(body: &[u8]) -> Option<String> {
+            let text = String::from_utf8_lossy(body);
+            let start = text.find("{\"")?;
+            let end = text[start..].find("\r\n--")?;
+            let json: serde_json::Value = serde_json::from_str(&text[start..start + end]).ok()?;
+            json["id"].as_str().map(str::to_string)
         }
 
         let server_state = Arc::new(Mutex::new(ServerState::default()));
         let state_ref = Arc::clone(&server_state);
-        let query_count = Arc::new(AtomicUsize::new(0));
-        let query_ref = Arc::clone(&query_count);
 
         let (base_url, stop, handle) = spawn_mock_drive_http_server(move |method, target, body| {
             let mut st = state_ref.lock().unwrap();
+            if method == "PATCH" {
+                st.patch_calls += 1;
+                return Some((200, "{}".to_string()));
+            }
+            if method == "GET" && target.starts_with("/drive/v3/files/generateIds") {
+                st.generate_id_calls += 1;
+                // First generateIds call hits transient 503 to verify read-only retry.
+                if st.generate_id_calls == 1 {
+                    return Some((503, r#"{"error":{"message":"transient"}}"#.to_string()));
+                }
+                let id = if st.created_folder_id.is_none() {
+                    "gen-fld-1"
+                } else {
+                    "gen-fil-1"
+                };
+                return Some((200, serde_json::json!({ "ids": [id] }).to_string()));
+            }
             if method == "POST" && target.starts_with("/drive/v3/files") {
-                st.folder_posts += 1;
                 let json: serde_json::Value = serde_json::from_slice(body).unwrap();
-                st.created_folder_id = Some("fld-1".to_string());
-                st.created_folder_create_id = json["appProperties"][CREATE_ID_PROPERTY]
-                    .as_str()
-                    .map(str::to_string);
+                let req_id = json["id"].as_str().unwrap().to_string();
+                st.folder_post_ids.push(req_id.clone());
+                if st.created_folder_id.as_deref() == Some(req_id.as_str()) {
+                    return Some((
+                        409,
+                        r#"{"error":{"errors":[{"reason":"alreadyExists"}],"message":"File already exists"}}"#
+                            .to_string(),
+                    ));
+                }
+                st.created_folder_id = Some(req_id);
                 // Simulate connection drop AFTER server committed the create.
                 return None;
             }
             if method == "POST" && target.starts_with("/upload/drive/v3/files") {
-                st.file_posts += 1;
-                let text = String::from_utf8_lossy(body);
-                if let Some(idx) = text.find("gpuiNotesCreateId") {
-                    let rest = &text[idx..];
-                    if let Some(val_start) = rest.find(":\"").map(|i| i + 2) {
-                        if let Some(val_end) = rest[val_start..].find('"') {
-                            st.created_file_create_id =
-                                Some(rest[val_start..val_start + val_end].to_string());
-                        }
-                    }
+                let req_id = extract_multipart_json_id(body).unwrap();
+                st.file_post_ids.push(req_id.clone());
+                if st.created_file_id.as_deref() == Some(req_id.as_str()) {
+                    return Some((
+                        409,
+                        r#"{"error":{"errors":[{"reason":"alreadyExists"}],"message":"File already exists"}}"#
+                            .to_string(),
+                    ));
                 }
+                let text = String::from_utf8_lossy(body);
                 if let Some(content_pos) = text.find("text/markdown; charset=utf-8\r\n\r\n") {
                     let after = &body[content_pos + "text/markdown; charset=utf-8\r\n\r\n".len()..];
                     if let Some(end) = after.windows(4).position(|w| w == b"\r\n--") {
                         st.created_file_content = after[..end].to_vec();
                     }
                 }
-                st.created_file_id = Some("fil-1".to_string());
+                st.created_file_id = Some(req_id);
+                // Simulate a subsequent collaborator edit landing after the first POST committed.
+                st.created_file_content = b"# Collaborator edit\n".to_vec();
+                st.collaborator_edited = true;
                 // Simulate 503 after server committed the multipart upload.
                 return Some((503, r#"{"error":{"message":"backend timeout"}}"#.to_string()));
             }
-            if method == "GET" && target.starts_with("/drive/v3/files/fil-1?alt=media") {
-                let text = String::from_utf8_lossy(&st.created_file_content).to_string();
-                return Some((200, text));
+            if method == "GET" && target.starts_with("/drive/v3/files/gen-fld-1?") {
+                return Some((
+                    200,
+                    serde_json::json!({
+                        "id": "gen-fld-1",
+                        "name": "Projects",
+                        "parents": ["root-1"],
+                        "mimeType": FOLDER_MIME_TYPE,
+                        "trashed": false
+                    })
+                    .to_string(),
+                ));
             }
-            if method == "GET" && target.starts_with("/drive/v3/files?") {
-                query_ref.fetch_add(1, Ordering::Relaxed);
-                let decoded: String = url::form_urlencoded::parse(target.split_once('?').unwrap().1.as_bytes())
-                    .find(|(k, _)| k == "q")
-                    .map(|(_, v)| v.into_owned())
-                    .unwrap_or_default();
-                if let Some(cid) = &st.created_folder_create_id {
-                    if decoded.contains(cid) {
-                        return Some((
-                            200,
-                            serde_json::json!({
-                                "files": [{
-                                    "id": "fld-1",
-                                    "name": "Projects",
-                                    "parents": ["root-1"],
-                                    "mimeType": FOLDER_MIME_TYPE,
-                                    "trashed": false
-                                }]
-                            })
-                            .to_string(),
-                        ));
-                    }
-                }
-                if let Some(cid) = &st.created_file_create_id {
-                    if decoded.contains(cid) {
-                        return Some((
-                            200,
-                            serde_json::json!({
-                                "files": [{
-                                    "id": "fil-1",
-                                    "name": "spec.md",
-                                    "parents": ["fld-1"],
-                                    "mimeType": "text/markdown",
-                                    "trashed": false,
-                                    "md5Checksum": "abc123",
-                                    "modifiedTime": "2026-01-01T00:00:00Z"
-                                }]
-                            })
-                            .to_string(),
-                        ));
-                    }
-                }
-                return Some((200, r#"{"files":[]}"#.to_string()));
+            if method == "GET" && target.starts_with("/drive/v3/files/gen-fil-1?") {
+                return Some((
+                    200,
+                    serde_json::json!({
+                        "id": "gen-fil-1",
+                        "name": "spec.md",
+                        "parents": ["gen-fld-1"],
+                        "mimeType": "text/markdown",
+                        "trashed": false,
+                        "md5Checksum": "collab-md5",
+                        "modifiedTime": "2026-01-01T00:01:00Z"
+                    })
+                    .to_string(),
+                ));
             }
             Some((404, r#"{"error":{"message":"unexpected"}}"#.to_string()))
         });
@@ -3453,20 +3495,38 @@ mod tests {
         .with_retry_delay(Duration::from_millis(5));
 
         let folder = api.create_folder("root-1", "Projects").unwrap();
-        assert_eq!(folder.id, "fld-1");
+        assert_eq!(folder.id, "gen-fld-1");
         assert_eq!(folder.name, "Projects");
 
-        let file = api.create_file("fld-1", "spec.md", b"# Spec\n").unwrap();
-        assert_eq!(file.id, "fil-1");
+        let file = api.create_file("gen-fld-1", "spec.md", b"# Spec\n").unwrap();
+        assert_eq!(file.id, "gen-fil-1");
         assert_eq!(file.name, "spec.md");
+        assert_eq!(file.md5_checksum.as_deref(), Some("collab-md5"));
 
         stop.store(true, Ordering::Relaxed);
         handle.join().unwrap();
 
         let st = server_state.lock().unwrap();
-        assert_eq!(st.folder_posts, 1, "create_folder must not issue a second POST");
-        assert_eq!(st.file_posts, 1, "create_file must not issue a second POST");
-        assert!(query_count.load(Ordering::Relaxed) >= 2);
+        assert_eq!(st.generate_id_calls, 3);
+        assert_eq!(
+            st.folder_post_ids,
+            vec!["gen-fld-1".to_string(), "gen-fld-1".to_string()],
+            "create_folder retries must reuse the exact same generated id"
+        );
+        assert_eq!(
+            st.file_post_ids,
+            vec!["gen-fil-1".to_string(), "gen-fil-1".to_string()],
+            "create_file retries must reuse the exact same generated id"
+        );
+        assert_eq!(
+            st.patch_calls, 0,
+            "409 recovery must return existing metadata without issuing any PATCH"
+        );
+        assert!(st.collaborator_edited);
+        assert_eq!(
+            st.created_file_content, b"# Collaborator edit\n",
+            "subsequent remote collaborator edit must never be overwritten"
+        );
     }
 
     #[test]
@@ -3476,9 +3536,25 @@ mod tests {
 
         let post_attempts = Arc::new(AtomicUsize::new(0));
         let post_ref = Arc::clone(&post_attempts);
+        let post_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let post_ids_ref = Arc::clone(&post_ids);
 
-        let (base_url, stop, handle) = spawn_mock_drive_http_server(move |method, target, _body| {
+        let (base_url, stop, handle) = spawn_mock_drive_http_server(move |method, target, body| {
+            if method == "GET" && target.starts_with("/drive/v3/files/generateIds") {
+                return Some((200, r#"{"ids":["gen-retry-1"]}"#.to_string()));
+            }
             if method == "POST" && target.starts_with("/upload/drive/v3/files") {
+                let text = String::from_utf8_lossy(body);
+                if let Some(start) = text.find("{\"") {
+                    if let Some(end) = text[start..].find("\r\n--") {
+                        let json: serde_json::Value =
+                            serde_json::from_str(&text[start..start + end]).unwrap();
+                        post_ids_ref
+                            .lock()
+                            .unwrap()
+                            .push(json["id"].as_str().unwrap().to_string());
+                    }
+                }
                 let attempt = post_ref.fetch_add(1, Ordering::Relaxed);
                 if attempt == 0 {
                     return Some((503, r#"{"error":{"message":"try again"}}"#.to_string()));
@@ -3486,7 +3562,7 @@ mod tests {
                 return Some((
                     200,
                     serde_json::json!({
-                        "id": "fil-2",
+                        "id": "gen-retry-1",
                         "name": "retry.md",
                         "parents": ["root-1"],
                         "mimeType": "text/markdown",
@@ -3496,9 +3572,6 @@ mod tests {
                     })
                     .to_string(),
                 ));
-            }
-            if method == "GET" && target.starts_with("/drive/v3/files?") {
-                return Some((200, r#"{"files":[]}"#.to_string()));
             }
             Some((404, r#"{"error":{"message":"unexpected"}}"#.to_string()))
         });
@@ -3514,8 +3587,12 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         handle.join().unwrap();
 
-        assert_eq!(created.id, "fil-2");
+        assert_eq!(created.id, "gen-retry-1");
         assert_eq!(post_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            *post_ids.lock().unwrap(),
+            vec!["gen-retry-1".to_string(), "gen-retry-1".to_string()]
+        );
     }
 
     #[test]
@@ -3630,5 +3707,231 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert!(!dir.path().join(STATE_FILE_NAME).exists());
         assert!(!dir.path().join("remote.md").exists());
+    }
+
+    #[test]
+    fn b6_folder_swap_checkpoint_prevents_reswap_when_later_download_fails() {
+        struct FailFirstDownloadApi<'a> {
+            inner: &'a MockDriveApi,
+            fail_next: AtomicBool,
+        }
+
+        impl DriveApi for FailFirstDownloadApi<'_> {
+            fn find_or_create_root_folder(
+                &self,
+                name: &str,
+                hint_id: Option<&str>,
+            ) -> io::Result<String> {
+                self.inner.find_or_create_root_folder(name, hint_id)
+            }
+            fn list_children(&self, folder_id: &str) -> io::Result<Vec<RemoteItem>> {
+                self.inner.list_children(folder_id)
+            }
+            fn get_start_page_token(&self) -> io::Result<String> {
+                self.inner.get_start_page_token()
+            }
+            fn list_changes(&self, page_token: &str) -> io::Result<(Vec<RemoteItem>, String)> {
+                self.inner.list_changes(page_token)
+            }
+            fn download_file(&self, file_id: &str) -> io::Result<Vec<u8>> {
+                if self.fail_next.swap(false, Ordering::Relaxed) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "simulated download failure",
+                    ));
+                }
+                self.inner.download_file(file_id)
+            }
+            fn create_folder(&self, parent_id: &str, name: &str) -> io::Result<RemoteItem> {
+                self.inner.create_folder(parent_id, name)
+            }
+            fn create_file(
+                &self,
+                parent_id: &str,
+                name: &str,
+                content: &[u8],
+            ) -> io::Result<RemoteItem> {
+                self.inner.create_file(parent_id, name, content)
+            }
+            fn update_file(&self, file_id: &str, content: &[u8]) -> io::Result<RemoteItem> {
+                self.inner.update_file(file_id, content)
+            }
+            fn trash_file(&self, file_id: &str) -> io::Result<()> {
+                self.inner.trash_file(file_id)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let api = MockDriveApi::new();
+        let root_id = api.find_or_create_root_folder("Notes", None).unwrap();
+        let a_id = api.seed_folder(&root_id, "Alpha");
+        let b_id = api.seed_folder(&root_id, "Beta");
+        let a_file = api.seed_file(&a_id, "a.md", b"alpha v1");
+        let b_file = api.seed_file(&b_id, "b.md", b"beta v1");
+
+        sync_once(&api, dir.path(), "Notes", None).unwrap();
+        let token_before_swap = load_sync_state(&dir.path().join(STATE_FILE_NAME))
+            .unwrap()
+            .start_page_token;
+
+        // Swap Alpha <-> Beta AND update both files remotely so sync #2 must download.
+        api.remote_move_or_rename(&a_id, Some(&root_id), "Beta");
+        api.remote_move_or_rename(&b_id, Some(&root_id), "Alpha");
+        api.remote_update(&a_file, b"alpha v2");
+        api.remote_update(&b_file, b"beta v2");
+
+        // Sync #2: folder swap runs, then file download fails.
+        let failing_api = FailFirstDownloadApi {
+            inner: &api,
+            fail_next: AtomicBool::new(true),
+        };
+        let err = sync_once(&failing_api, dir.path(), "Notes", None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // Checkpoint must have persisted swapped folders/files while keeping prior token.
+        let checkpoint = load_sync_state(&dir.path().join(STATE_FILE_NAME)).unwrap();
+        assert_eq!(checkpoint.start_page_token, token_before_swap);
+        assert_eq!(checkpoint.folders.get("Beta"), Some(&a_id));
+        assert_eq!(checkpoint.folders.get("Alpha"), Some(&b_id));
+        assert!(checkpoint.files.contains_key("Beta/a.md"));
+        assert!(checkpoint.files.contains_key("Alpha/b.md"));
+
+        // Sync #3 replays the same changes page and must NOT swap folders back.
+        let report = sync_once(&api, dir.path(), "Notes", None).unwrap();
+        assert_eq!(report.deleted_remote, 0);
+        assert_eq!(report.pulled, 2);
+        assert_eq!(fs::read(dir.path().join("Beta/a.md")).unwrap(), b"alpha v2");
+        assert_eq!(fs::read(dir.path().join("Alpha/b.md")).unwrap(), b"beta v2");
+        assert!(!dir.path().join("Beta/b.md").exists());
+        assert!(!dir.path().join("Alpha/a.md").exists());
+    }
+
+    #[test]
+    fn r2_1_long_conflict_filename_truncates_cleanly_without_spinning() {
+        let vault_root = tempfile::tempdir().unwrap();
+        let mirror_dir = vault_root.path().join("Drive");
+        let api = MockDriveApi::new();
+        let root_id = api.find_or_create_root_folder("Notes", None).unwrap();
+
+        // 240-byte ASCII filename (237-byte stem + ".md").
+        let long_ascii = format!("{}.md", "a".repeat(237));
+        assert_eq!(long_ascii.len(), 240);
+        let ascii_id = api.seed_file(&root_id, &long_ascii, b"base");
+
+        // Multi-byte UTF-8 long filename (239 bytes: 59 * 4-byte emoji + ".md").
+        let long_utf8 = format!("{}.md", "🦀".repeat(59));
+        assert_eq!(long_utf8.len(), 239);
+        let utf8_id = api.seed_file(&root_id, &long_utf8, b"base utf8");
+
+        sync_once_with_options(&api, &mirror_dir, "Notes", None, Some(vault_root.path()), None)
+            .unwrap();
+
+        fs::write(mirror_dir.join(&long_ascii), b"local ascii").unwrap();
+        api.remote_update(&ascii_id, b"remote ascii");
+        fs::write(mirror_dir.join(&long_utf8), b"local utf8").unwrap();
+        api.remote_update(&utf8_id, b"remote utf8");
+
+        let report = sync_once_with_options(
+            &api,
+            &mirror_dir,
+            "Notes",
+            None,
+            Some(vault_root.path()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.conflicts, 2);
+        assert_eq!(fs::read(mirror_dir.join(&long_ascii)).unwrap(), b"remote ascii");
+        assert_eq!(fs::read(mirror_dir.join(&long_utf8)).unwrap(), b"remote utf8");
+
+        let conflict_names: Vec<String> = fs::read_dir(&mirror_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.ends_with(" (conflict).md"))
+            .collect();
+        assert_eq!(conflict_names.len(), 2);
+        for name in &conflict_names {
+            assert!(
+                name.len() <= MAX_CONFLICT_FILENAME_BYTES,
+                "conflict filename {name:?} exceeded byte budget"
+            );
+            assert!(api.get_file_by_path(&root_id, name).is_some());
+        }
+        let ascii_conflict = conflict_names.iter().find(|n| n.starts_with('a')).unwrap();
+        assert_eq!(fs::read(mirror_dir.join(ascii_conflict)).unwrap(), b"local ascii");
+        let utf8_conflict = conflict_names.iter().find(|n| n.starts_with('🦀')).unwrap();
+        assert_eq!(fs::read(mirror_dir.join(utf8_conflict)).unwrap(), b"local utf8");
+    }
+
+    #[test]
+    fn r2_2_leading_space_filename_syncs_and_ineligible_local_file_not_trashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = MockDriveApi::new();
+        let root_id = api.find_or_create_root_folder("Notes", None).unwrap();
+
+        // Part A: leading-space note filename syncs cleanly in both directions.
+        fs::write(dir.path().join(" meeting.md"), b"agenda v1").unwrap();
+        let r1 = sync_once(&api, dir.path(), "Notes", None).unwrap();
+        assert_eq!(r1.pushed, 1);
+        assert_eq!(r1.deleted_remote, 0);
+        let remote_meeting = api.get_file_by_path(&root_id, " meeting.md").unwrap();
+        assert_eq!(remote_meeting.content, b"agenda v1");
+
+        // Second sync must not treat ` meeting.md` as missing/deleted.
+        let r2 = sync_once(&api, dir.path(), "Notes", None).unwrap();
+        assert_eq!(r2.deleted_remote, 0);
+        assert!(dir.path().join(" meeting.md").exists());
+
+        api.remote_update(&remote_meeting.item.id, b"agenda v2");
+        let r3 = sync_once(&api, dir.path(), "Notes", None).unwrap();
+        assert_eq!(r3.pulled, 1);
+        assert_eq!(fs::read(dir.path().join(" meeting.md")).unwrap(), b"agenda v2");
+
+        // Part B: an existing local file skipped as ineligible must NOT cause its remote copy to be trashed.
+        let hidden_id = api.seed_file(&root_id, ".dot-tracked.md", b"hidden note");
+        // Advance Drive change token past `.dot-tracked.md` creation so next sync sees no remote event.
+        sync_once(&api, dir.path(), "Notes", None).unwrap();
+        fs::write(dir.path().join(".dot-tracked.md"), b"hidden note").unwrap();
+        let mut state = load_sync_state(&dir.path().join(STATE_FILE_NAME)).unwrap();
+        state.files.insert(
+            ".dot-tracked.md".to_string(),
+            FileSyncState {
+                remote_id: hidden_id.clone(),
+                local_sha256: hash_revision(b"hidden note"),
+                remote_md5: Some(hash_revision(b"hidden note")),
+                remote_modified_time: None,
+            },
+        );
+        save_sync_state(dir.path(), &state).unwrap();
+
+        let r4 = sync_once(&api, dir.path(), "Notes", None).unwrap();
+        assert_eq!(r4.deleted_remote, 0);
+        assert!(!api.state.lock().unwrap().entries[&hidden_id].item.trashed);
+
+        // Once the local file is actually removed from disk, sync trashes the remote copy.
+        fs::remove_file(dir.path().join(".dot-tracked.md")).unwrap();
+        let r5 = sync_once(&api, dir.path(), "Notes", None).unwrap();
+        assert_eq!(r5.deleted_remote, 1);
+        assert!(api.state.lock().unwrap().entries[&hidden_id].item.trashed);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            fs::write(dir.path().join("sym-note.md"), b"real").unwrap();
+            sync_once(&api, dir.path(), "Notes", None).unwrap();
+            let sym_id = api.get_file_by_path(&root_id, "sym-note.md").unwrap().item.id;
+
+            let outside = tempfile::tempdir().unwrap();
+            let target = outside.path().join("outside.md");
+            fs::write(&target, b"outside").unwrap();
+            fs::remove_file(dir.path().join("sym-note.md")).unwrap();
+            symlink(&target, dir.path().join("sym-note.md")).unwrap();
+
+            let r_sym = sync_once(&api, dir.path(), "Notes", None).unwrap();
+            assert_eq!(r_sym.deleted_remote, 0);
+            assert!(!api.state.lock().unwrap().entries[&sym_id].item.trashed);
+        }
     }
 }

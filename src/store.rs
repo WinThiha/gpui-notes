@@ -221,9 +221,6 @@ impl Store {
             }
         }
         for other in existing {
-            if other == candidate {
-                continue;
-            }
             if folder_names_match(&other.name, &candidate.name) {
                 return Err(invalid_input("Another synced folder already uses that name."));
             }
@@ -264,10 +261,18 @@ impl Store {
     fn root_for(&self, path: &Path) -> io::Result<&Path> {
         if path.starts_with(&self.root) {
             Ok(&self.root)
-        } else if let Some(mount) = self.mounts.iter().find(|mount| path.starts_with(&mount.path)) {
-            let others: Vec<SyncMount> = self.mounts.iter()
-                .filter(|other| *other != mount)
-                .cloned()
+        } else if let Some((mount_idx, mount)) = self
+            .mounts
+            .iter()
+            .enumerate()
+            .find(|(_, mount)| path.starts_with(&mount.path))
+        {
+            let others: Vec<SyncMount> = self
+                .mounts
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != mount_idx)
+                .map(|(_, m)| m.clone())
                 .collect();
             Self::validate_mount(&self.root, &others, mount)?;
             Ok(&mount.path)
@@ -1954,6 +1959,24 @@ mod tests {
         assert!(Store::validate_mount(&local, &child_existing, &SyncMount::new("Parent", mount_a)).is_err());
 
         assert!(Store::validate_mount(&local, &existing, &SyncMount::new("gpui-notes", mount_b)).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn validate_mount_and_active_mounts_reject_identical_duplicate_mount() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let local = root.path().join("local");
+        let shared = root.path().join("Shared");
+        fs::create_dir_all(&local)?;
+        fs::create_dir_all(&shared)?;
+
+        let mount = SyncMount::new("Shared", shared.clone());
+        let existing = vec![mount.clone()];
+        assert!(Store::validate_mount(&local, &existing, &mount).is_err());
+
+        let store = Store::open_with_mounts(local, vec![mount.clone(), mount])?;
+        assert_eq!(store.active_mounts().len(), 1);
+        assert!(store.root_for(&shared.join("Note.md")).is_err());
         Ok(())
     }
 
