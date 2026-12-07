@@ -734,23 +734,7 @@ impl Store {
     }
 
     fn lock_writes(&self) -> io::Result<fs::File> {
-        let path = self.root.join(".notes-write.lock");
-        let mut options = fs::OpenOptions::new();
-        options.read(true).write(true).create(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            // Open the reparse point itself, and prevent renaming the lock while held.
-            options.custom_flags(0x0020_0000).share_mode(0x3);
-        }
-        if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file() || is_link(&path, &meta)) {
-            return Err(invalid_input("Invalid vault write lock."));
-        }
-        let file = options.open(&path)?;
-        let root = self.root.canonicalize()?;
-        verify_open_file(&file, &path, &root.join(".notes-write.lock"))?;
-        file.lock()?;
-        Ok(file)
+        lock_vault_writes(&self.root)
     }
 
     fn write_checked(
@@ -1238,6 +1222,26 @@ fn is_hidden(path: &Path) -> bool {
 }
 
 #[doc(hidden)]
+pub fn lock_vault_writes(root: &Path) -> io::Result<fs::File> {
+    let path = root.join(".notes-write.lock");
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the reparse point itself, and prevent renaming the lock while held.
+        options.custom_flags(0x0020_0000).share_mode(0x3);
+    }
+    if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file() || is_link(&path, &meta)) {
+        return Err(invalid_input("Invalid vault write lock."));
+    }
+    let file = options.open(&path)?;
+    let root = root.canonicalize()?;
+    verify_open_file(&file, &path, &root.join(".notes-write.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 pub fn is_link(_path: &Path, meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {

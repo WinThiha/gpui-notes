@@ -2,7 +2,7 @@
 
 `gpui-notes` supports syncing notes to Google Drive using your own Google Cloud OAuth credentials (**Bring Your Own Key / BYOK**). Because you use your own personal OAuth client, there is **zero shared quota** across users and you stay completely in control of API access.
 
-> **Privacy & Scope (`drive.file`):** `gpui-notes` only requests the `https://www.googleapis.com/auth/drive.file` OAuth scope. It can only access the folder and note files that `gpui-notes` creates itself—never the rest of your Google Drive.
+> **Privacy & Scopes (`drive.file`, `userinfo.email`):** `gpui-notes` requests `https://www.googleapis.com/auth/drive.file` (for app-created folders and note files—never the rest of your Google Drive) and `https://www.googleapis.com/auth/userinfo.email` (to display the connected Google account email in Settings).
 
 ## 1. Create a Google Cloud Project & Enable the Drive API
 

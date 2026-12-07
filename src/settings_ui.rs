@@ -427,26 +427,31 @@ impl NotesApp {
 
         let drive_connecting = matches!(self.drive_sync_status, DriveSyncStatus::Connecting);
         let drive_syncing = matches!(self.drive_sync_status, DriveSyncStatus::Syncing);
+        let drive_disconnecting = self.drive_disconnecting;
         let (drive_conn_desc, drive_conn_ctrl): (String, AnyElement) =
-            if self.settings.google_drive.enabled {
+            if self.settings.google_drive.enabled || drive_disconnecting {
                 let email = self
                     .settings
                     .google_drive
                     .account_email
                     .as_deref()
                     .unwrap_or("Google account");
-                let status_label = match &self.drive_sync_status {
-                    DriveSyncStatus::Idle => {
-                        if self.drive_mount_available() {
-                            "Connected"
-                        } else {
-                            "Local mirror unavailable"
+                let status_label = if drive_disconnecting {
+                    "Disconnecting…"
+                } else {
+                    match &self.drive_sync_status {
+                        DriveSyncStatus::Idle => {
+                            if self.drive_mount_available() {
+                                "Connected"
+                            } else {
+                                "Local mirror unavailable"
+                            }
                         }
+                        DriveSyncStatus::Connecting => "Connecting…",
+                        DriveSyncStatus::Syncing => "Syncing…",
+                        DriveSyncStatus::Synced(summary) => summary.as_str(),
+                        DriveSyncStatus::Error(err) => err.as_str(),
                     }
-                    DriveSyncStatus::Connecting => "Connecting…",
-                    DriveSyncStatus::Syncing => "Syncing…",
-                    DriveSyncStatus::Synced(summary) => summary.as_str(),
-                    DriveSyncStatus::Error(err) => err.as_str(),
                 };
                 let desc = format!("Connected as {email} · {status_label}");
                 let ctrl = h_flex()
@@ -455,7 +460,9 @@ impl NotesApp {
                         Button::new("drive-sync-now")
                             .small()
                             .outline()
-                            .disabled(drive_syncing || self.drive_disconnect_confirm)
+                            .disabled(
+                                drive_syncing || self.drive_disconnect_confirm || drive_disconnecting,
+                            )
                             .label(if drive_syncing { "Syncing…" } else { "Sync now" })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.trigger_drive_sync(window, cx)
@@ -465,8 +472,12 @@ impl NotesApp {
                         Button::new("drive-disconnect")
                             .small()
                             .ghost()
-                            .disabled(self.drive_disconnect_confirm)
-                            .label("Disconnect")
+                            .disabled(self.drive_disconnect_confirm || drive_disconnecting)
+                            .label(if drive_disconnecting {
+                                "Disconnecting…"
+                            } else {
+                                "Disconnect"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.request_disconnect_google_drive(cx)
                             })),
@@ -513,7 +524,7 @@ impl NotesApp {
                 (desc, ctrl)
             };
 
-        let drive_folder_row = if self.settings.google_drive.enabled {
+        let drive_folder_row = if self.settings.google_drive.enabled || drive_disconnecting {
             self.render_setting_row(
                 "Drive folder name",
                 format!(
@@ -547,7 +558,7 @@ impl NotesApp {
                 Button::new("drive-choose-mirror")
                     .small()
                     .outline()
-                    .disabled(drive_connecting || drive_syncing)
+                    .disabled(drive_connecting || drive_syncing || drive_disconnecting)
                     .label("Choose folder…")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.choose_drive_mirror_dir(window, cx)
@@ -558,7 +569,7 @@ impl NotesApp {
                     Button::new("drive-reset-mirror")
                         .small()
                         .ghost()
-                        .disabled(drive_connecting || drive_syncing)
+                        .disabled(drive_connecting || drive_syncing || drive_disconnecting)
                         .label("Reset")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.reset_drive_mirror_dir(window, cx)
@@ -587,7 +598,11 @@ impl NotesApp {
                             .min_w_0()
                             .text_xs()
                             .text_color(theme.foreground)
-                            .child("Disconnect Google Drive? Choose whether to keep or delete the local mirror files."),
+                            .child(if drive_disconnecting {
+                                "Disconnecting Google Drive…"
+                            } else {
+                                "Disconnect Google Drive? Choose whether to keep or delete the local mirror files."
+                            }),
                     )
                     .child(
                         h_flex()
@@ -598,6 +613,7 @@ impl NotesApp {
                                 Button::new("drive-disconnect-keep")
                                     .small()
                                     .outline()
+                                    .disabled(drive_disconnecting)
                                     .label("Keep local files")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.confirm_disconnect_google_drive(false, window, cx)
@@ -607,6 +623,7 @@ impl NotesApp {
                                 Button::new("drive-disconnect-delete")
                                     .small()
                                     .danger()
+                                    .disabled(drive_disconnecting)
                                     .label("Delete local mirror")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.confirm_disconnect_google_drive(true, window, cx)
@@ -616,6 +633,7 @@ impl NotesApp {
                                 Button::new("drive-disconnect-cancel")
                                     .small()
                                     .ghost()
+                                    .disabled(drive_disconnecting)
                                     .label("Cancel")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cancel_disconnect_google_drive(cx)

@@ -14,7 +14,8 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -203,8 +204,11 @@ pub(crate) struct NotesApp {
     pub(crate) drive_sync_status: DriveSyncStatus,
     drive_sync_in_flight: bool,
     drive_sync_pending: bool,
+    drive_sync_cancel: Option<Arc<AtomicBool>>,
+    drive_sync_worker_lock: Arc<Mutex<()>>,
     pub(crate) drive_pending_client: Option<DriveClientConfig>,
     pub(crate) drive_disconnect_confirm: bool,
+    pub(crate) drive_disconnecting: bool,
     pub(crate) drive_folder_input: Entity<InputState>,
     drive_poll_task: Option<Task<()>>,
     drive_debounce_task: Option<Task<()>>,
@@ -383,8 +387,11 @@ impl NotesApp {
             drive_sync_status: DriveSyncStatus::Idle,
             drive_sync_in_flight: false,
             drive_sync_pending: false,
+            drive_sync_cancel: None,
+            drive_sync_worker_lock: Arc::new(Mutex::new(())),
             drive_pending_client: None,
             drive_disconnect_confirm: false,
+            drive_disconnecting: false,
             drive_folder_input,
             drive_poll_task: None,
             drive_debounce_task: None,
@@ -697,6 +704,9 @@ impl NotesApp {
     }
 
     pub(crate) fn import_drive_credentials(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drive_disconnecting {
+            return;
+        }
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -758,7 +768,10 @@ impl NotesApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.drive_sync_in_flight || matches!(self.drive_sync_status, DriveSyncStatus::Connecting) {
+        if self.drive_disconnecting
+            || self.drive_sync_in_flight
+            || matches!(self.drive_sync_status, DriveSyncStatus::Connecting)
+        {
             self.set_status("Wait for Google Drive sync to finish before changing the mirror folder.", cx);
             return;
         }
@@ -855,7 +868,7 @@ impl NotesApp {
     }
 
     pub(crate) fn connect_google_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.drive_sync_status, DriveSyncStatus::Connecting) {
+        if self.drive_disconnecting || matches!(self.drive_sync_status, DriveSyncStatus::Connecting) {
             return;
         }
         let folder_name_changed = self.sync_drive_folder_name_from_input(window, cx);
@@ -966,7 +979,7 @@ impl NotesApp {
     }
 
     pub(crate) fn trigger_drive_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings.google_drive.enabled {
+        if !self.settings.google_drive.enabled || self.drive_disconnecting {
             return;
         }
         if self.drive_sync_in_flight {
@@ -987,9 +1000,29 @@ impl NotesApp {
         };
         let folder_name = self.settings.google_drive.folder_name.clone();
         let folder_id = self.settings.google_drive.folder_id.clone();
+        let vault_root = self.store.root.clone();
+        let synced_folder = self.settings.synced_folder.clone();
+
+        if let Err(err) = validate_drive_mount_candidate(
+            &vault_root,
+            synced_folder.as_ref(),
+            &folder_name,
+            &mirror_dir,
+            false,
+        ) {
+            self.drive_sync_status =
+                DriveSyncStatus::Error(format!("Local mirror is invalid: {err}"));
+            cx.notify();
+            return;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_lock = Arc::clone(&self.drive_sync_worker_lock);
 
         self.drive_sync_in_flight = true;
         self.drive_sync_pending = false;
+        self.drive_sync_cancel = Some(Arc::clone(&cancel));
         self.drive_sync_status = DriveSyncStatus::Syncing;
         cx.notify();
 
@@ -997,26 +1030,75 @@ impl NotesApp {
             let sync_result = cx
                 .background_executor()
                 .spawn(async move {
+                    let _worker_guard = worker_lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "Sync cancelled.",
+                        ));
+                    }
                     let creds = notes::drive_auth::load_credentials(&creds_path)?.ok_or_else(|| {
                         std::io::Error::new(
                             std::io::ErrorKind::NotFound,
                             "Google Drive credentials missing. Please reconnect.",
                         )
                     })?;
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "Sync cancelled.",
+                        ));
+                    }
                     let (access_token, _) = notes::drive_auth::refresh_access_token(&creds)?;
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "Sync cancelled.",
+                        ));
+                    }
+                    if let Err(err) = validate_drive_mount_candidate(
+                        &vault_root,
+                        synced_folder.as_ref(),
+                        &folder_name,
+                        &mirror_dir,
+                        false,
+                    ) {
+                        return Err(std::io::Error::new(
+                            err.kind(),
+                            format!("Local mirror is invalid: {err}"),
+                        ));
+                    }
                     let api = notes::drive_sync::HttpDriveApi::new(access_token);
-                    notes::drive_sync::sync_once(
+                    notes::drive_sync::sync_once_with_options(
                         &api,
                         &mirror_dir,
                         &folder_name,
                         folder_id.as_deref(),
+                        Some(&vault_root),
+                        Some(worker_cancel.as_ref()),
                     )
                 })
                 .await;
 
             this.update_in(cx, |this, window, cx| {
                 this.drive_sync_in_flight = false;
-                if !this.settings.google_drive.enabled {
+                if this
+                    .drive_sync_cancel
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &cancel))
+                {
+                    this.drive_sync_cancel = None;
+                }
+                if !this.settings.google_drive.enabled
+                    || this.drive_disconnecting
+                    || cancel.load(Ordering::Relaxed)
+                    || matches!(
+                        &sync_result,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted
+                    )
+                {
                     this.drive_sync_pending = false;
                     return;
                 }
@@ -1051,6 +1133,7 @@ impl NotesApp {
                 }
                 if std::mem::take(&mut this.drive_sync_pending)
                     && this.settings.google_drive.enabled
+                    && !this.drive_disconnecting
                 {
                     this.trigger_drive_sync(window, cx);
                 }
@@ -1128,11 +1211,17 @@ impl NotesApp {
     }
 
     pub(crate) fn request_disconnect_google_drive(&mut self, cx: &mut Context<Self>) {
+        if self.drive_disconnecting {
+            return;
+        }
         self.drive_disconnect_confirm = true;
         cx.notify();
     }
 
     pub(crate) fn cancel_disconnect_google_drive(&mut self, cx: &mut Context<Self>) {
+        if self.drive_disconnecting {
+            return;
+        }
         self.drive_disconnect_confirm = false;
         cx.notify();
     }
@@ -1143,52 +1232,86 @@ impl NotesApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.drive_disconnecting {
+            return;
+        }
         if !self.flush_save(cx) {
             return;
         }
-        self.drive_disconnect_confirm = false;
+        self.drive_disconnecting = true;
         self.drive_poll_task = None;
         self.drive_debounce_task = None;
         self.drive_pending_client = None;
         self.drive_sync_pending = false;
-
-        if let Some(creds_path) = settings::drive_credentials_path()
-            && let Err(err) = notes::drive_auth::delete_credentials(&creds_path)
-        {
-            self.fail("Could not delete Drive credentials", err, cx);
+        if let Some(cancel) = &self.drive_sync_cancel {
+            cancel.store(true, Ordering::Relaxed);
         }
 
+        let creds_path = settings::drive_credentials_path();
         let mirror_dir = self.settings.google_drive.effective_mirror_dir();
+        let vault_root = self.store.root.clone();
+        let synced_folder = self.settings.synced_folder.clone();
+        let worker_lock = Arc::clone(&self.drive_sync_worker_lock);
+
         self.settings.google_drive.enabled = false;
         self.settings.google_drive.folder_id = None;
         self.settings.google_drive.account_email = None;
         self.save_settings(cx);
 
         self.vault_watcher = None;
-
-        if remove_local_mirror
-            && let Some(dir) = &mirror_dir
-            && !paths_overlap(dir, &self.store.root)
-            && self
-                .settings
-                .synced_folder
-                .as_deref()
-                .is_none_or(|synced| !paths_overlap(dir, synced))
-            && dir.exists()
-            && let Err(err) = std::fs::remove_dir_all(dir)
-        {
-            self.fail("Could not delete Google Drive local mirror", err, cx);
-        }
-
         self.store.mounts = configured_mounts(&self.settings);
-        self.store.sync_from_disk();
-        self.available_mounts = Self::compute_available_mounts(&self.store);
-        self.reconcile_current_note(window, cx, true);
         self.reload_task = None;
         self.reload_pending = false;
-        self.start_vault_watcher(window, cx);
-        self.drive_sync_status = DriveSyncStatus::Idle;
-        self.refresh_after_sync(cx);
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let (creds_err, mirror_err) = cx
+                .background_executor()
+                .spawn(async move {
+                    let _worker_guard = worker_lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let creds_err = creds_path
+                        .as_deref()
+                        .and_then(|path| notes::drive_auth::delete_credentials(path).err());
+                    let mirror_err = if remove_local_mirror
+                        && let Some(dir) = &mirror_dir
+                        && !paths_overlap(dir, &vault_root)
+                        && synced_folder
+                            .as_deref()
+                            .is_none_or(|synced| !paths_overlap(dir, synced))
+                        && dir.exists()
+                    {
+                        std::fs::remove_dir_all(dir).err()
+                    } else {
+                        None
+                    };
+                    (creds_err, mirror_err)
+                })
+                .await;
+
+            this.update_in(cx, |this, window, cx| {
+                this.drive_disconnecting = false;
+                this.drive_disconnect_confirm = false;
+                if let Some(err) = creds_err {
+                    this.fail("Could not delete Drive credentials", err, cx);
+                }
+                if let Some(err) = mirror_err {
+                    this.fail("Could not delete Google Drive local mirror", err, cx);
+                }
+                this.store.mounts = configured_mounts(&this.settings);
+                this.store.sync_from_disk();
+                this.available_mounts = Self::compute_available_mounts(&this.store);
+                this.reconcile_current_note(window, cx, true);
+                this.reload_task = None;
+                this.reload_pending = false;
+                this.start_vault_watcher(window, cx);
+                this.drive_sync_status = DriveSyncStatus::Idle;
+                this.refresh_after_sync(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn check_for_updates(&mut self, user_initiated: bool, cx: &mut Context<Self>) {
@@ -2163,7 +2286,7 @@ impl NotesApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings.google_drive.enabled {
+        if self.settings.google_drive.enabled || self.drive_disconnecting {
             return;
         }
         match ev {
@@ -2235,7 +2358,7 @@ impl NotesApp {
             } else {
                 self.sync_external_changes(window, cx);
             }
-            if self.settings.google_drive.enabled {
+            if self.settings.google_drive.enabled && !self.drive_disconnecting {
                 self.trigger_drive_sync(window, cx);
             }
         } else {

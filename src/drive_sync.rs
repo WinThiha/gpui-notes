@@ -1,16 +1,18 @@
 //! Cross-platform Google Drive v3 client and 3-way mirror sync engine.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use ureq::Agent;
 
-use crate::store::{hash_revision, is_link};
+use crate::store::{hash_revision, is_link, lock_vault_writes};
 
 pub const STATE_FILE_NAME: &str = ".drive-sync-state.json";
 
@@ -21,6 +23,7 @@ const FILE_FIELDS: &str = "id,name,parents,mimeType,trashed,md5Checksum,modified
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RETRY_ATTEMPTS: usize = 4;
+const CREATE_ID_PROPERTY: &str = "gpuiNotesCreateId";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteItem {
@@ -62,6 +65,7 @@ pub struct HttpDriveApi {
     access_token: String,
     api_base: String,
     upload_base: String,
+    retry_base_delay: Duration,
 }
 
 impl HttpDriveApi {
@@ -83,7 +87,14 @@ impl HttpDriveApi {
             access_token: access_token.into(),
             api_base: api_base.into().trim_end_matches('/').to_string(),
             upload_base: upload_base.into().trim_end_matches('/').to_string(),
+            retry_base_delay: Duration::from_millis(500),
         }
+    }
+
+    #[cfg(test)]
+    fn with_retry_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
     }
 
     fn auth_header(&self) -> String {
@@ -94,7 +105,7 @@ impl HttpDriveApi {
     where
         F: FnMut() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     {
-        let mut backoff = Duration::from_millis(500);
+        let mut backoff = self.retry_base_delay;
         for attempt in 0..MAX_RETRY_ATTEMPTS {
             match make_request() {
                 Ok(mut response) => {
@@ -140,6 +151,107 @@ impl HttpDriveApi {
         }
         Err(io::Error::other("Exhausted Google Drive API retries"))
     }
+
+    fn execute_idempotent_create<F, P, L, T>(
+        &self,
+        mut make_request: F,
+        parse_response: P,
+        mut lookup_existing: L,
+    ) -> io::Result<T>
+    where
+        F: FnMut() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+        P: Fn(&[u8]) -> io::Result<T>,
+        L: FnMut() -> io::Result<Option<T>>,
+    {
+        let mut backoff = self.retry_base_delay;
+        for attempt in 0..MAX_RETRY_ATTEMPTS {
+            match make_request() {
+                Ok(mut response) => {
+                    let status = response.status().as_u16();
+                    let retry_after = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|secs| Duration::from_secs(secs.min(10)));
+
+                    let body = response
+                        .body_mut()
+                        .with_config()
+                        .limit(MAX_DOWNLOAD_BYTES)
+                        .read_to_vec()
+                        .map_err(map_ureq_error)?;
+
+                    if (200..300).contains(&status) {
+                        return parse_response(&body);
+                    }
+
+                    let is_retryable = status == 429
+                        || (500..=599).contains(&status)
+                        || (status == 403 && is_rate_limit_body(&body));
+
+                    if is_retryable {
+                        if attempt + 1 < MAX_RETRY_ATTEMPTS {
+                            thread::sleep(retry_after.unwrap_or(backoff));
+                            backoff = (backoff * 2).min(Duration::from_secs(10));
+                            if let Some(existing) = lookup_existing()? {
+                                return Ok(existing);
+                            }
+                            continue;
+                        }
+                        if let Some(existing) = lookup_existing()? {
+                            return Ok(existing);
+                        }
+                    }
+
+                    return Err(map_drive_http_error(status, &body));
+                }
+                Err(err) => {
+                    if is_transient_ureq_error(&err) {
+                        if attempt + 1 < MAX_RETRY_ATTEMPTS {
+                            thread::sleep(backoff);
+                            backoff = (backoff * 2).min(Duration::from_secs(10));
+                            if let Some(existing) = lookup_existing()? {
+                                return Ok(existing);
+                            }
+                            continue;
+                        }
+                        if let Some(existing) = lookup_existing()? {
+                            return Ok(existing);
+                        }
+                    }
+                    return Err(map_ureq_error(err));
+                }
+            }
+        }
+        Err(io::Error::other("Exhausted Google Drive API retries"))
+    }
+
+    fn find_by_create_id(&self, parent_id: &str, create_id: &str) -> io::Result<Option<RemoteItem>> {
+        let escaped_parent = escape_drive_query(parent_id);
+        let escaped_id = escape_drive_query(create_id);
+        let query = format!(
+            "'{escaped_parent}' in parents and appProperties has {{ key='{CREATE_ID_PROPERTY}' and value='{escaped_id}' }} and trashed = false"
+        );
+        let list_url = format!("{}/files", self.api_base);
+        let list_fields = format!("files({FILE_FIELDS})");
+        let (_, body) = self.execute_with_retry(|| {
+            self.agent
+                .get(&list_url)
+                .header("Authorization", &self.auth_header())
+                .query("q", &query)
+                .query("fields", &list_fields)
+                .query("pageSize", "10")
+                .query("spaces", "drive")
+                .call()
+        })?;
+        let parsed: DriveFileListJson = parse_json(&body)?;
+        Ok(parsed
+            .files
+            .into_iter()
+            .find(|f| !f.trashed)
+            .map(DriveFileJson::into_remote_item))
+    }
 }
 
 impl DriveApi for HttpDriveApi {
@@ -155,7 +267,10 @@ impl DriveApi for HttpDriveApi {
             }) {
                 Ok((_, body)) => {
                     let raw: DriveFileJson = parse_json(&body)?;
-                    if !raw.trashed && raw.mime_type.as_deref() == Some(FOLDER_MIME_TYPE) {
+                    if !raw.trashed
+                        && raw.mime_type.as_deref() == Some(FOLDER_MIME_TYPE)
+                        && raw.name == name
+                    {
                         return Ok(raw.id);
                     }
                 }
@@ -186,20 +301,30 @@ impl DriveApi for HttpDriveApi {
         }
 
         let create_url = format!("{}/files", self.api_base);
+        let create_id = random_hex_id()?;
         let payload = serde_json::json!({
             "name": name,
             "mimeType": FOLDER_MIME_TYPE,
+            "appProperties": {
+                CREATE_ID_PROPERTY: create_id,
+            },
         });
         let payload_bytes = serde_json::to_vec(&payload).map_err(io::Error::other)?;
-        let (_, body) = self.execute_with_retry(|| {
-            self.agent
-                .post(&create_url)
-                .header("Authorization", &self.auth_header())
-                .header("Content-Type", "application/json; charset=UTF-8")
-                .query("fields", FILE_FIELDS)
-                .send(&payload_bytes)
-        })?;
-        let created: DriveFileJson = parse_json(&body)?;
+        let created = self.execute_idempotent_create(
+            || {
+                self.agent
+                    .post(&create_url)
+                    .header("Authorization", &self.auth_header())
+                    .header("Content-Type", "application/json; charset=UTF-8")
+                    .query("fields", FILE_FIELDS)
+                    .send(&payload_bytes)
+            },
+            |body| {
+                let created: DriveFileJson = parse_json(body)?;
+                Ok(created.into_remote_item())
+            },
+            || self.find_by_create_id("root", &create_id),
+        )?;
         Ok(created.id)
     }
 
@@ -321,29 +446,42 @@ impl DriveApi for HttpDriveApi {
 
     fn create_folder(&self, parent_id: &str, name: &str) -> io::Result<RemoteItem> {
         let url = format!("{}/files", self.api_base);
+        let create_id = random_hex_id()?;
         let payload = serde_json::json!({
             "name": name,
             "mimeType": FOLDER_MIME_TYPE,
             "parents": [parent_id],
+            "appProperties": {
+                CREATE_ID_PROPERTY: create_id,
+            },
         });
         let payload_bytes = serde_json::to_vec(&payload).map_err(io::Error::other)?;
-        let (_, body) = self.execute_with_retry(|| {
-            self.agent
-                .post(&url)
-                .header("Authorization", &self.auth_header())
-                .header("Content-Type", "application/json; charset=UTF-8")
-                .query("fields", FILE_FIELDS)
-                .send(&payload_bytes)
-        })?;
-        let created: DriveFileJson = parse_json(&body)?;
-        Ok(created.into_remote_item())
+        self.execute_idempotent_create(
+            || {
+                self.agent
+                    .post(&url)
+                    .header("Authorization", &self.auth_header())
+                    .header("Content-Type", "application/json; charset=UTF-8")
+                    .query("fields", FILE_FIELDS)
+                    .send(&payload_bytes)
+            },
+            |body| {
+                let created: DriveFileJson = parse_json(body)?;
+                Ok(created.into_remote_item())
+            },
+            || self.find_by_create_id(parent_id, &create_id),
+        )
     }
 
     fn create_file(&self, parent_id: &str, name: &str, content: &[u8]) -> io::Result<RemoteItem> {
         let boundary = random_boundary()?;
+        let create_id = random_hex_id()?;
         let metadata = serde_json::json!({
             "name": name,
             "parents": [parent_id],
+            "appProperties": {
+                CREATE_ID_PROPERTY: create_id,
+            },
         });
         let metadata_json = serde_json::to_string(&metadata).map_err(io::Error::other)?;
         let content_type = note_mime_type(name);
@@ -358,17 +496,32 @@ impl DriveApi for HttpDriveApi {
 
         let header_ct = format!("multipart/related; boundary={boundary}");
         let url = format!("{}/files", self.upload_base);
-        let (_, body) = self.execute_with_retry(|| {
-            self.agent
-                .post(&url)
-                .header("Authorization", &self.auth_header())
-                .header("Content-Type", &header_ct)
-                .query("uploadType", "multipart")
-                .query("fields", FILE_FIELDS)
-                .send(&multipart)
-        })?;
-        let created: DriveFileJson = parse_json(&body)?;
-        Ok(created.into_remote_item())
+        self.execute_idempotent_create(
+            || {
+                self.agent
+                    .post(&url)
+                    .header("Authorization", &self.auth_header())
+                    .header("Content-Type", &header_ct)
+                    .query("uploadType", "multipart")
+                    .query("fields", FILE_FIELDS)
+                    .send(&multipart)
+            },
+            |body| {
+                let created: DriveFileJson = parse_json(body)?;
+                Ok(created.into_remote_item())
+            },
+            || {
+                let Some(existing) = self.find_by_create_id(parent_id, &create_id)? else {
+                    return Ok(None);
+                };
+                if existing.md5_checksum.is_some()
+                    && self.download_file(&existing.id).is_ok_and(|bytes| bytes == content)
+                {
+                    return Ok(Some(existing));
+                }
+                Ok(Some(self.update_file(&existing.id, content)?))
+            },
+        )
     }
 
     fn update_file(&self, file_id: &str, content: &[u8]) -> io::Result<RemoteItem> {
@@ -485,6 +638,8 @@ struct DriveErrorReason {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct SyncState {
     folder_id: String,
+    #[serde(default)]
+    folder_name: Option<String>,
     start_page_token: Option<String>,
     #[serde(default)]
     files: BTreeMap<String, FileSyncState>,
@@ -529,29 +684,65 @@ pub fn sync_once(
     folder_name: &str,
     folder_id_hint: Option<&str>,
 ) -> io::Result<DriveSyncReport> {
-    fs::create_dir_all(mirror_dir)?;
+    sync_once_with_options(api, mirror_dir, folder_name, folder_id_hint, None, None)
+}
 
-    let state_path = mirror_dir.join(STATE_FILE_NAME);
+/// Reconciles `mirror_dir` with the remote Google Drive folder `folder_name`,
+/// optionally coordinating local filesystem mutations with `vault_lock_root`
+/// and stopping promptly when `cancel` is signalled.
+pub fn sync_once_with_options(
+    api: &dyn DriveApi,
+    mirror_dir: &Path,
+    folder_name: &str,
+    folder_id_hint: Option<&str>,
+    vault_lock_root: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<DriveSyncReport> {
+    check_cancelled(cancel)?;
+    let canonical_mirror = ensure_mirror_dir(mirror_dir)?;
+    let state_path = canonical_mirror.join(STATE_FILE_NAME);
+    verify_state_file_not_link(&state_path)?;
     let mut state = load_sync_state(&state_path)?;
 
-    let hint = folder_id_hint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| (!state.folder_id.is_empty()).then_some(state.folder_id.as_str()));
+    let destination_changed = state
+        .folder_name
+        .as_deref()
+        .is_some_and(|prev| prev != folder_name);
 
+    let explicit_hint = folder_id_hint.map(str::trim).filter(|s| !s.is_empty());
+    let hint = if destination_changed {
+        explicit_hint
+    } else {
+        explicit_hint.or_else(|| (!state.folder_id.is_empty()).then_some(state.folder_id.as_str()))
+    };
+
+    check_cancelled(cancel)?;
     let folder_id = api.find_or_create_root_folder(folder_name, hint)?;
-    let is_bootstrap = state.start_page_token.is_none() || state.folder_id != folder_id;
+    check_cancelled(cancel)?;
 
-    if state.folder_id != folder_id {
+    let is_bootstrap =
+        destination_changed || state.start_page_token.is_none() || state.folder_id != folder_id;
+
+    if destination_changed || state.folder_id != folder_id {
         state = SyncState {
             folder_id: folder_id.clone(),
+            folder_name: Some(folder_name.to_string()),
             ..Default::default()
         };
+    } else {
+        state.folder_name = Some(folder_name.to_string());
     }
 
     let mut local_dirs = BTreeSet::new();
     let mut local_files = BTreeMap::new();
-    scan_local_mirror(mirror_dir, "", &mut local_dirs, &mut local_files)?;
+    scan_local_mirror(
+        mirror_dir,
+        &canonical_mirror,
+        "",
+        &mut local_dirs,
+        &mut local_files,
+        cancel,
+    )?;
 
     let mut report = DriveSyncReport {
         folder_id: folder_id.clone(),
@@ -559,6 +750,7 @@ pub fn sync_once(
     };
 
     if is_bootstrap {
+        check_cancelled(cancel)?;
         let start_token = api.get_start_page_token()?;
         let mut remote_folders = BTreeMap::new();
         let mut remote_files = BTreeMap::new();
@@ -568,10 +760,16 @@ pub fn sync_once(
             "",
             &mut remote_folders,
             &mut remote_files,
+            cancel,
         )?;
 
-        for rel_dir in remote_folders.keys() {
-            fs::create_dir_all(mirror_dir.join(rel_dir))?;
+        check_cancelled(cancel)?;
+        if !remote_folders.is_empty() {
+            let _lock = acquire_write_lock(vault_lock_root)?;
+            for rel_dir in remote_folders.keys() {
+                check_cancelled(cancel)?;
+                ensure_confined_dir(mirror_dir, rel_dir)?;
+            }
         }
         state.folders = remote_folders;
         state.files.clear();
@@ -583,17 +781,28 @@ pub fn sync_once(
             .collect();
 
         for rel_path in all_paths {
+            check_cancelled(cancel)?;
             let local = local_files.get(&rel_path);
             let remote = remote_files.get(&rel_path);
             match (local, remote) {
                 (None, Some(item)) => {
                     let bytes = api.download_file(&item.id)?;
+                    check_cancelled(cancel)?;
                     let sha = hash_revision(&bytes);
-                    atomic_write(&mirror_dir.join(&rel_path), &bytes)?;
-                    state
-                        .files
-                        .insert(rel_path, FileSyncState::from_remote(sha, item));
-                    report.pulled += 1;
+                    apply_remote_pull_or_conflict(
+                        api,
+                        mirror_dir,
+                        vault_lock_root,
+                        &folder_id,
+                        &mut state,
+                        &local_files,
+                        &mut report,
+                        &rel_path,
+                        None,
+                        item,
+                        &bytes,
+                        &sha,
+                    )?;
                 }
                 (Some(local_file), None) => {
                     let uploaded = upload_new_local_file(
@@ -611,26 +820,27 @@ pub fn sync_once(
                 }
                 (Some(local_file), Some(item)) => {
                     let remote_bytes = api.download_file(&item.id)?;
+                    check_cancelled(cancel)?;
                     let remote_sha = hash_revision(&remote_bytes);
                     if remote_sha == local_file.sha256 {
                         state
                             .files
                             .insert(rel_path, FileSyncState::from_remote(remote_sha, item));
                     } else {
-                        resolve_conflict(
+                        apply_remote_pull_or_conflict(
                             api,
                             mirror_dir,
+                            vault_lock_root,
                             &folder_id,
                             &mut state,
                             &local_files,
+                            &mut report,
                             &rel_path,
-                            &local_file.bytes,
-                            &local_file.sha256,
+                            None,
                             item,
                             &remote_bytes,
                             &remote_sha,
                         )?;
-                        report.conflicts += 1;
                     }
                 }
                 (None, None) => {}
@@ -638,11 +848,13 @@ pub fn sync_once(
         }
 
         for rel_dir in &local_dirs {
+            check_cancelled(cancel)?;
             ensure_remote_folder(api, &folder_id, &mut state.folders, rel_dir)?;
         }
 
+        check_cancelled(cancel)?;
         state.start_page_token = Some(start_token);
-        save_sync_state(&state_path, &state)?;
+        save_sync_state(mirror_dir, &state)?;
         return Ok(report);
     }
 
@@ -650,66 +862,21 @@ pub fn sync_once(
         .start_page_token
         .clone()
         .expect("non-bootstrap sync has start_page_token");
+    check_cancelled(cancel)?;
     let (changes, next_token) = api.list_changes(&current_token)?;
+    check_cancelled(cancel)?;
 
-    let mut folder_id_to_path: HashMap<String, String> = HashMap::new();
-    folder_id_to_path.insert(folder_id.clone(), String::new());
-    for (rel_dir, remote_id) in &state.folders {
-        folder_id_to_path.insert(remote_id.clone(), rel_dir.clone());
-    }
-
-    // Resolve any newly created remote folders (including nested hierarchies) in fixed-point order.
-    let mut newly_added_dirs = Vec::new();
-    loop {
-        let mut progressed = false;
-        for item in &changes {
-            if !item.is_folder || item.trashed || folder_id_to_path.contains_key(&item.id) {
-                continue;
-            }
-            if !is_safe_segment(&item.name) || item.name.starts_with('.') {
-                continue;
-            }
-            let Some(parent_id) = item.parent_id.as_deref() else {
-                continue;
-            };
-            if let Some(parent_rel) = folder_id_to_path.get(parent_id).cloned() {
-                let rel_dir = join_rel_path(&parent_rel, &item.name);
-                folder_id_to_path.insert(item.id.clone(), rel_dir.clone());
-                state.folders.insert(rel_dir.clone(), item.id.clone());
-                newly_added_dirs.push(rel_dir);
-                progressed = true;
-            }
-        }
-        if !progressed {
-            break;
-        }
-    }
-
-    for rel_dir in &newly_added_dirs {
-        fs::create_dir_all(mirror_dir.join(rel_dir))?;
-    }
-
-    // Track remotely trashed folders (or folders moved outside our root subtree).
-    let mut trashed_folder_paths = Vec::new();
-    for item in &changes {
-        if !item.is_folder {
-            continue;
-        }
-        let Some(old_rel) = folder_id_to_path.get(&item.id).cloned() else {
-            continue;
-        };
-        if old_rel.is_empty() {
-            continue;
-        }
-        let moved_outside = item
-            .parent_id
-            .as_deref()
-            .is_some_and(|pid| !folder_id_to_path.contains_key(pid));
-        if item.trashed || moved_outside {
-            state.folders.remove(&old_rel);
-            trashed_folder_paths.push(old_rel);
-        }
-    }
+    let (folder_id_to_path, newly_added_dirs, mut trashed_folder_paths) =
+        apply_remote_folder_changes(
+            mirror_dir,
+            vault_lock_root,
+            &folder_id,
+            &mut state,
+            &mut local_dirs,
+            &mut local_files,
+            &changes,
+            cancel,
+        )?;
 
     let mut tracked_id_to_path: HashMap<String, String> = state
         .files
@@ -754,12 +921,18 @@ pub fn sync_once(
                 let new_rel = join_rel_path(parent_dir, &item.name);
                 if let Some(old_path) = tracked_id_to_path.get(&item.id).cloned() {
                     if old_path != new_rel {
+                        check_cancelled(cancel)?;
                         // Remote file was renamed or moved within the synced subtree.
-                        if let (Some(old_entry), Some(local_file)) =
-                            (state.files.get(&old_path), local_files.get(&old_path))
-                        {
-                            if local_file.sha256 == old_entry.local_sha256 {
-                                let _ = fs::remove_file(mirror_dir.join(&old_path));
+                        if let Some(old_entry) = state.files.get(&old_path).cloned() {
+                            let _lock = acquire_write_lock(vault_lock_root)?;
+                            if let Some(cur) = read_local_file_confined(mirror_dir, &old_path)? {
+                                if cur.sha256 == old_entry.local_sha256 {
+                                    confined_remove_file(mirror_dir, &old_path)?;
+                                    local_files.remove(&old_path);
+                                } else {
+                                    local_files.insert(old_path.clone(), cur);
+                                }
+                            } else {
                                 local_files.remove(&old_path);
                             }
                         }
@@ -787,6 +960,7 @@ pub fn sync_once(
         .collect();
 
     for rel_path in all_paths {
+        check_cancelled(cancel)?;
         let prev = state.files.get(&rel_path).cloned();
         let local = local_files.get(&rel_path);
         let remote_event = remote_events.get(&rel_path);
@@ -802,38 +976,62 @@ pub fn sync_once(
             (Some(_), None, Some(RemoteFileEvent::Trashed)) => {
                 state.files.remove(&rel_path);
             }
-            // Deleted locally, edited remotely -> pull remote edit.
-            (Some(_), None, Some(RemoteFileEvent::Updated(item))) => {
-                let bytes = api.download_file(&item.id)?;
-                let sha = hash_revision(&bytes);
-                atomic_write(&mirror_dir.join(&rel_path), &bytes)?;
-                state
-                    .files
-                    .insert(rel_path, FileSyncState::from_remote(sha, item));
-                report.pulled += 1;
+            // Deleted locally, remote update event -> check whether it is our own upload echo.
+            (Some(entry), None, Some(RemoteFileEvent::Updated(item))) => {
+                if !remote_metadata_changed(item, &entry) {
+                    api.trash_file(&entry.remote_id)?;
+                    state.files.remove(&rel_path);
+                    report.deleted_remote += 1;
+                } else {
+                    let bytes = api.download_file(&item.id)?;
+                    check_cancelled(cancel)?;
+                    let sha = hash_revision(&bytes);
+                    apply_remote_pull_or_conflict(
+                        api,
+                        mirror_dir,
+                        vault_lock_root,
+                        &folder_id,
+                        &mut state,
+                        &local_files,
+                        &mut report,
+                        &rel_path,
+                        None,
+                        item,
+                        &bytes,
+                        &sha,
+                    )?;
+                }
             }
             // Previously synced file: trashed remotely.
-            (Some(entry), Some(local_file), Some(RemoteFileEvent::Trashed)) => {
-                if local_file.sha256 == entry.local_sha256 {
-                    match fs::remove_file(mirror_dir.join(&rel_path)) {
-                        Ok(()) => {}
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                        Err(err) => return Err(err),
+            (Some(entry), Some(_local_file), Some(RemoteFileEvent::Trashed)) => {
+                let to_push = {
+                    let _lock = acquire_write_lock(vault_lock_root)?;
+                    match read_local_file_confined(mirror_dir, &rel_path)? {
+                        None => {
+                            state.files.remove(&rel_path);
+                            None
+                        }
+                        Some(cur) if cur.sha256 == entry.local_sha256 => {
+                            confined_remove_file(mirror_dir, &rel_path)?;
+                            state.files.remove(&rel_path);
+                            report.deleted_local += 1;
+                            None
+                        }
+                        Some(cur) => Some(cur),
                     }
-                    state.files.remove(&rel_path);
-                    report.deleted_local += 1;
-                } else {
-                    // Remote deleted while local was edited: re-upload local edit so nothing is lost.
+                };
+                if let Some(cur) = to_push {
+                    // Remote deleted while local was edited: keep local edit and re-upload.
                     let uploaded = upload_new_local_file(
                         api,
                         &folder_id,
                         &mut state.folders,
                         &rel_path,
-                        &local_file.bytes,
+                        &cur.bytes,
                     )?;
                     state.files.insert(
                         rel_path,
-                        FileSyncState::from_remote(local_file.sha256.clone(), &uploaded),
+                        FileSyncState::from_remote(cur.sha256, &uploaded),
                     );
                     report.pushed += 1;
                 }
@@ -882,6 +1080,7 @@ pub fn sync_once(
                 }
 
                 let remote_bytes = api.download_file(&item.id)?;
+                check_cancelled(cancel)?;
                 let remote_sha = hash_revision(&remote_bytes);
                 let remote_content_changed = remote_sha != entry.local_sha256;
 
@@ -907,11 +1106,20 @@ pub fn sync_once(
                         report.pushed += 1;
                     }
                     (false, true) => {
-                        atomic_write(&mirror_dir.join(&rel_path), &remote_bytes)?;
-                        state
-                            .files
-                            .insert(rel_path, FileSyncState::from_remote(remote_sha, item));
-                        report.pulled += 1;
+                        apply_remote_pull_or_conflict(
+                            api,
+                            mirror_dir,
+                            vault_lock_root,
+                            &folder_id,
+                            &mut state,
+                            &local_files,
+                            &mut report,
+                            &rel_path,
+                            Some(&entry.local_sha256),
+                            item,
+                            &remote_bytes,
+                            &remote_sha,
+                        )?;
                     }
                     (true, true) if remote_sha == local_file.sha256 => {
                         state
@@ -919,20 +1127,20 @@ pub fn sync_once(
                             .insert(rel_path, FileSyncState::from_remote(remote_sha, item));
                     }
                     (true, true) => {
-                        resolve_conflict(
+                        apply_remote_pull_or_conflict(
                             api,
                             mirror_dir,
+                            vault_lock_root,
                             &folder_id,
                             &mut state,
                             &local_files,
+                            &mut report,
                             &rel_path,
-                            &local_file.bytes,
-                            &local_file.sha256,
+                            None,
                             item,
                             &remote_bytes,
                             &remote_sha,
                         )?;
-                        report.conflicts += 1;
                     }
                 }
             }
@@ -954,36 +1162,47 @@ pub fn sync_once(
             // New remote-only file.
             (None, None, Some(RemoteFileEvent::Updated(item))) => {
                 let bytes = api.download_file(&item.id)?;
+                check_cancelled(cancel)?;
                 let sha = hash_revision(&bytes);
-                atomic_write(&mirror_dir.join(&rel_path), &bytes)?;
-                state
-                    .files
-                    .insert(rel_path, FileSyncState::from_remote(sha, item));
-                report.pulled += 1;
+                apply_remote_pull_or_conflict(
+                    api,
+                    mirror_dir,
+                    vault_lock_root,
+                    &folder_id,
+                    &mut state,
+                    &local_files,
+                    &mut report,
+                    &rel_path,
+                    None,
+                    item,
+                    &bytes,
+                    &sha,
+                )?;
             }
             // Both created independently without prior state.
             (None, Some(local_file), Some(RemoteFileEvent::Updated(item))) => {
                 let remote_bytes = api.download_file(&item.id)?;
+                check_cancelled(cancel)?;
                 let remote_sha = hash_revision(&remote_bytes);
                 if remote_sha == local_file.sha256 {
                     state
                         .files
                         .insert(rel_path, FileSyncState::from_remote(remote_sha, item));
                 } else {
-                    resolve_conflict(
+                    apply_remote_pull_or_conflict(
                         api,
                         mirror_dir,
+                        vault_lock_root,
                         &folder_id,
                         &mut state,
                         &local_files,
+                        &mut report,
                         &rel_path,
-                        &local_file.bytes,
-                        &local_file.sha256,
+                        None,
                         item,
                         &remote_bytes,
                         &remote_sha,
                     )?;
-                    report.conflicts += 1;
                 }
             }
             (None, None, None) | (None, None, Some(RemoteFileEvent::Trashed)) => {}
@@ -992,13 +1211,18 @@ pub fn sync_once(
 
     // Create any new local subdirectories on remote.
     for rel_dir in &local_dirs {
+        check_cancelled(cancel)?;
         ensure_remote_folder(api, &folder_id, &mut state.folders, rel_dir)?;
     }
 
     // Remove empty local directories whose remote folder was trashed.
-    trashed_folder_paths.sort_by_key(|p| std::cmp::Reverse(p.len()));
-    for rel_dir in trashed_folder_paths {
-        let _ = fs::remove_dir(mirror_dir.join(&rel_dir));
+    if !trashed_folder_paths.is_empty() {
+        trashed_folder_paths.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        check_cancelled(cancel)?;
+        let _lock = acquire_write_lock(vault_lock_root)?;
+        for rel_dir in trashed_folder_paths {
+            let _ = confined_remove_dir(mirror_dir, &rel_dir);
+        }
     }
 
     // Trash remote folders that were deleted locally (and have no remaining tracked files).
@@ -1015,50 +1239,302 @@ pub fn sync_once(
     let mut removed_sorted = removed_local_dirs;
     removed_sorted.sort_by_key(|p| std::cmp::Reverse(p.len()));
     for rel_dir in removed_sorted {
+        check_cancelled(cancel)?;
         if let Some(remote_folder_id) = state.folders.remove(&rel_dir) {
             api.trash_file(&remote_folder_id)?;
         }
     }
 
+    check_cancelled(cancel)?;
     state.start_page_token = Some(next_token);
-    save_sync_state(&state_path, &state)?;
+    save_sync_state(mirror_dir, &state)?;
     Ok(report)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_conflict(
+fn apply_remote_folder_changes(
+    mirror_dir: &Path,
+    vault_lock_root: Option<&Path>,
+    root_folder_id: &str,
+    state: &mut SyncState,
+    local_dirs: &mut BTreeSet<String>,
+    local_files: &mut BTreeMap<String, LocalFile>,
+    changes: &[RemoteItem],
+    cancel: Option<&AtomicBool>,
+) -> io::Result<(HashMap<String, String>, Vec<String>, Vec<String>)> {
+    let old_id_to_rel: HashMap<String, String> = state
+        .folders
+        .iter()
+        .map(|(rel, id)| (id.clone(), rel.clone()))
+        .collect();
+
+    let mut folder_meta: HashMap<String, (String, Option<String>)> = HashMap::new();
+    for (rel_dir, id) in &state.folders {
+        let (parent_rel, name) = rel_dir.rsplit_once('/').unwrap_or(("", rel_dir));
+        let parent_id = if parent_rel.is_empty() {
+            Some(root_folder_id.to_string())
+        } else {
+            state.folders.get(parent_rel).cloned()
+        };
+        folder_meta.insert(id.clone(), (name.to_string(), parent_id));
+    }
+
+    for item in changes {
+        if !item.is_folder || item.id == root_folder_id {
+            continue;
+        }
+        if item.trashed {
+            folder_meta.remove(&item.id);
+        } else {
+            folder_meta.insert(item.id.clone(), (item.name.clone(), item.parent_id.clone()));
+        }
+    }
+
+    let mut new_id_to_rel: HashMap<String, String> = HashMap::new();
+    new_id_to_rel.insert(root_folder_id.to_string(), String::new());
+    loop {
+        let mut progressed = false;
+        for (id, (name, parent_id)) in &folder_meta {
+            if new_id_to_rel.contains_key(id) {
+                continue;
+            }
+            if !is_safe_segment(name) || name.starts_with('.') {
+                continue;
+            }
+            let Some(pid) = parent_id.as_deref() else {
+                continue;
+            };
+            if let Some(parent_rel) = new_id_to_rel.get(pid).cloned() {
+                new_id_to_rel.insert(id.clone(), join_rel_path(&parent_rel, name));
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    let mut current_id_to_rel = old_id_to_rel.clone();
+    let mut moved_ids: Vec<String> = old_id_to_rel
+        .iter()
+        .filter_map(|(id, old_rel)| {
+            new_id_to_rel
+                .get(id)
+                .filter(|new_rel| *new_rel != old_rel)
+                .map(|_| id.clone())
+        })
+        .collect();
+    moved_ids.sort_by_key(|id| new_id_to_rel[id].split('/').count());
+
+    let mut staging_seq = 0usize;
+    for id in moved_ids {
+        check_cancelled(cancel)?;
+        let Some(cur_rel) = current_id_to_rel.get(&id).cloned() else {
+            continue;
+        };
+        let target_rel = new_id_to_rel[&id].clone();
+        if cur_rel == target_rel {
+            continue;
+        }
+
+        // If another tracked folder that also needs to move currently occupies `target_rel`,
+        // stage it temporarily inside `canonical_mirror` to break swaps cleanly.
+        if let Some(occupant_id) = current_id_to_rel
+            .iter()
+            .find_map(|(other_id, other_rel)| {
+                (other_id != &id && other_rel == &target_rel).then(|| other_id.clone())
+            })
+        {
+            let staging_name = loop {
+                let candidate = format!(".drive-sync-move-{staging_seq}");
+                staging_seq += 1;
+                if fs::symlink_metadata(mirror_dir.join(&candidate))
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                {
+                    break candidate;
+                }
+            };
+            let _lock = acquire_write_lock(vault_lock_root)?;
+            confined_move_dir_allow_staging(mirror_dir, &target_rel, &staging_name)?;
+            rewrite_moved_folder_keys(
+                &target_rel,
+                &staging_name,
+                state,
+                local_dirs,
+                local_files,
+                &mut current_id_to_rel,
+            );
+            current_id_to_rel.insert(occupant_id, staging_name);
+        }
+
+        let _lock = acquire_write_lock(vault_lock_root)?;
+        confined_move_dir_allow_staging(mirror_dir, &cur_rel, &target_rel)?;
+        rewrite_moved_folder_keys(
+            &cur_rel,
+            &target_rel,
+            state,
+            local_dirs,
+            local_files,
+            &mut current_id_to_rel,
+        );
+        current_id_to_rel.insert(id, target_rel);
+    }
+
+    let mut newly_added_pairs: Vec<(String, String)> = new_id_to_rel
+        .iter()
+        .filter(|(id, _)| id.as_str() != root_folder_id && !old_id_to_rel.contains_key(*id))
+        .map(|(id, rel)| (id.clone(), rel.clone()))
+        .collect();
+    newly_added_pairs.sort_by_key(|(_, rel)| rel.split('/').count());
+
+    let mut newly_added_dirs = Vec::new();
+    if !newly_added_pairs.is_empty() {
+        check_cancelled(cancel)?;
+        let _lock = acquire_write_lock(vault_lock_root)?;
+        for (id, rel_dir) in newly_added_pairs {
+            check_cancelled(cancel)?;
+            ensure_confined_dir(mirror_dir, &rel_dir)?;
+            state.folders.insert(rel_dir.clone(), id);
+            newly_added_dirs.push(rel_dir);
+        }
+    }
+
+    let existing_folders: Vec<(String, String)> = state
+        .folders
+        .iter()
+        .map(|(rel, id)| (rel.clone(), id.clone()))
+        .collect();
+    let mut trashed_folder_paths = Vec::new();
+    for (rel_dir, id) in existing_folders {
+        if !new_id_to_rel.contains_key(&id) {
+            state.folders.remove(&rel_dir);
+            trashed_folder_paths.push(rel_dir);
+        }
+    }
+
+    Ok((new_id_to_rel, newly_added_dirs, trashed_folder_paths))
+}
+
+fn rewrite_moved_folder_keys(
+    old_prefix: &str,
+    new_prefix: &str,
+    state: &mut SyncState,
+    local_dirs: &mut BTreeSet<String>,
+    local_files: &mut BTreeMap<String, LocalFile>,
+    current_id_to_rel: &mut HashMap<String, String>,
+) {
+    let rewrite = |path: &str| -> Option<String> {
+        if path == old_prefix {
+            Some(new_prefix.to_string())
+        } else {
+            path.strip_prefix(old_prefix)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .map(|rest| format!("{new_prefix}/{rest}"))
+        }
+    };
+
+    let old_folders = std::mem::take(&mut state.folders);
+    for (k, v) in old_folders {
+        let new_k = rewrite(&k).unwrap_or(k);
+        state.folders.insert(new_k, v);
+    }
+
+    let old_files = std::mem::take(&mut state.files);
+    for (k, v) in old_files {
+        let new_k = rewrite(&k).unwrap_or(k);
+        state.files.insert(new_k, v);
+    }
+
+    let old_dirs = std::mem::take(local_dirs);
+    for d in old_dirs {
+        let new_d = rewrite(&d).unwrap_or(d);
+        local_dirs.insert(new_d);
+    }
+
+    let old_local_files = std::mem::take(local_files);
+    for (k, v) in old_local_files {
+        let new_k = rewrite(&k).unwrap_or(k);
+        local_files.insert(new_k, v);
+    }
+
+    for rel in current_id_to_rel.values_mut() {
+        if let Some(updated) = rewrite(rel) {
+            *rel = updated;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_remote_pull_or_conflict(
     api: &dyn DriveApi,
     mirror_dir: &Path,
+    vault_lock_root: Option<&Path>,
     root_folder_id: &str,
     state: &mut SyncState,
     local_files: &BTreeMap<String, LocalFile>,
+    report: &mut DriveSyncReport,
     rel_path: &str,
-    local_bytes: &[u8],
-    local_sha: &str,
+    expected_unchanged_sha: Option<&str>,
     remote_item: &RemoteItem,
     remote_bytes: &[u8],
     remote_sha: &str,
 ) -> io::Result<()> {
-    let conflict_rel = next_conflict_path(rel_path, local_files, &state.files, mirror_dir);
-    atomic_write(&mirror_dir.join(&conflict_rel), local_bytes)?;
-    atomic_write(&mirror_dir.join(rel_path), remote_bytes)?;
+    let conflict_to_upload: Option<(String, LocalFile)> = {
+        let _lock = acquire_write_lock(vault_lock_root)?;
+        let current = read_local_file_confined(mirror_dir, rel_path)?;
+        match current {
+            Some(cur) if cur.sha256 == remote_sha => {
+                state.files.insert(
+                    rel_path.to_string(),
+                    FileSyncState::from_remote(remote_sha.to_string(), remote_item),
+                );
+                None
+            }
+            Some(cur) if expected_unchanged_sha.is_some_and(|exp| cur.sha256 == exp) => {
+                confined_atomic_write(mirror_dir, rel_path, remote_bytes)?;
+                state.files.insert(
+                    rel_path.to_string(),
+                    FileSyncState::from_remote(remote_sha.to_string(), remote_item),
+                );
+                report.pulled += 1;
+                None
+            }
+            Some(cur) => {
+                let conflict_rel = next_conflict_path(rel_path, local_files, &state.files, mirror_dir);
+                confined_atomic_write(mirror_dir, &conflict_rel, &cur.bytes)?;
+                confined_atomic_write(mirror_dir, rel_path, remote_bytes)?;
+                Some((conflict_rel, cur))
+            }
+            None => {
+                confined_atomic_write(mirror_dir, rel_path, remote_bytes)?;
+                state.files.insert(
+                    rel_path.to_string(),
+                    FileSyncState::from_remote(remote_sha.to_string(), remote_item),
+                );
+                report.pulled += 1;
+                None
+            }
+        }
+    };
 
-    let uploaded_conflict = upload_new_local_file(
-        api,
-        root_folder_id,
-        &mut state.folders,
-        &conflict_rel,
-        local_bytes,
-    )?;
-
-    state.files.insert(
-        rel_path.to_string(),
-        FileSyncState::from_remote(remote_sha.to_string(), remote_item),
-    );
-    state.files.insert(
-        conflict_rel,
-        FileSyncState::from_remote(local_sha.to_string(), &uploaded_conflict),
-    );
+    if let Some((conflict_rel, cur)) = conflict_to_upload {
+        let uploaded_conflict = upload_new_local_file(
+            api,
+            root_folder_id,
+            &mut state.folders,
+            &conflict_rel,
+            &cur.bytes,
+        )?;
+        state.files.insert(
+            rel_path.to_string(),
+            FileSyncState::from_remote(remote_sha.to_string(), remote_item),
+        );
+        state.files.insert(
+            conflict_rel,
+            FileSyncState::from_remote(cur.sha256, &uploaded_conflict),
+        );
+        report.conflicts += 1;
+    }
     Ok(())
 }
 
@@ -1089,7 +1565,8 @@ fn next_conflict_path(
         let candidate_rel = join_rel_path(dir, &candidate_name);
         if !local_files.contains_key(&candidate_rel)
             && !state_files.contains_key(&candidate_rel)
-            && !mirror_dir.join(&candidate_rel).exists()
+            && fs::symlink_metadata(mirror_dir.join(&candidate_rel))
+                .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
         {
             return candidate_rel;
         }
@@ -1113,9 +1590,12 @@ fn collect_remote_tree(
     prefix: &str,
     folders: &mut BTreeMap<String, String>,
     files: &mut BTreeMap<String, RemoteItem>,
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<()> {
+    check_cancelled(cancel)?;
     let children = api.list_children(folder_id)?;
     for item in children {
+        check_cancelled(cancel)?;
         if item.trashed || item.name.starts_with('.') || !is_safe_segment(&item.name) {
             continue;
         }
@@ -1123,7 +1603,7 @@ fn collect_remote_tree(
         if item.is_folder {
             let child_id = item.id.clone();
             folders.insert(rel.clone(), child_id.clone());
-            collect_remote_tree(api, &child_id, &rel, folders, files)?;
+            collect_remote_tree(api, &child_id, &rel, folders, files, cancel)?;
         } else if is_valid_note_name(&item.name) {
             files.insert(rel, item);
         }
@@ -1133,22 +1613,41 @@ fn collect_remote_tree(
 
 fn scan_local_mirror(
     root: &Path,
+    canonical_root: &Path,
     prefix: &str,
     dirs: &mut BTreeSet<String>,
     files: &mut BTreeMap<String, LocalFile>,
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<()> {
+    check_cancelled(cancel)?;
     let current = if prefix.is_empty() {
         root.to_path_buf()
     } else {
         root.join(prefix)
     };
-    let entries = match fs::read_dir(&current) {
+    let current_meta = match fs::symlink_metadata(&current) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if current_meta.file_type().is_symlink()
+        || is_link(&current, &current_meta)
+        || !current_meta.is_dir()
+    {
+        return Ok(());
+    }
+    let canonical_current = current.canonicalize()?;
+    if !canonical_current.starts_with(canonical_root) {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(&canonical_current) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
 
     for entry in entries {
+        check_cancelled(cancel)?;
         let entry = entry?;
         let name_os = entry.file_name();
         let Some(name) = name_os.to_str() else {
@@ -1167,7 +1666,7 @@ fn scan_local_mirror(
         let rel = join_rel_path(prefix, name);
         if meta.is_dir() {
             dirs.insert(rel.clone());
-            scan_local_mirror(root, &rel, dirs, files)?;
+            scan_local_mirror(root, canonical_root, &rel, dirs, files, cancel)?;
         } else if meta.is_file() && is_valid_note_name(name) {
             let bytes = fs::read(&path)?;
             let sha256 = hash_revision(&bytes);
@@ -1242,7 +1741,421 @@ fn has_tracked_descendant(files: &BTreeMap<String, FileSyncState>, rel_dir: &str
     files.keys().any(|path| path.starts_with(&prefix))
 }
 
+fn check_cancelled(cancel: Option<&AtomicBool>) -> io::Result<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "Sync cancelled."));
+    }
+    Ok(())
+}
+
+fn acquire_write_lock(vault_lock_root: Option<&Path>) -> io::Result<Option<fs::File>> {
+    vault_lock_root.map(lock_vault_writes).transpose()
+}
+
+fn invalid_mirror_path(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+fn verify_not_link_dir(path: &Path, msg: &str) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || is_link(path, &meta) {
+        return Err(invalid_mirror_path(msg));
+    }
+    if !meta.is_dir() {
+        return Err(invalid_mirror_path(format!(
+            "Expected a directory at {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_mirror_dir(mirror_dir: &Path) -> io::Result<PathBuf> {
+    match fs::symlink_metadata(mirror_dir) {
+        Ok(_) => verify_mirror_dir(mirror_dir),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let abs = std::path::absolute(mirror_dir)?;
+            let mut missing = Vec::new();
+            let mut cursor = abs.as_path();
+            loop {
+                match fs::symlink_metadata(cursor) {
+                    Ok(_) => {
+                        verify_not_link_dir(
+                            cursor,
+                            "Drive mirror ancestor cannot be a symlink or junction.",
+                        )?;
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        let Some(name) = cursor.file_name() else {
+                            return Err(e);
+                        };
+                        missing.push(name.to_os_string());
+                        cursor = cursor.parent().ok_or(e)?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut cur = cursor.to_path_buf();
+            for component in missing.into_iter().rev() {
+                cur.push(component);
+                match fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+                verify_not_link_dir(&cur, "Drive mirror directory cannot be a symlink or junction.")?;
+            }
+            verify_mirror_dir(mirror_dir)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn verify_mirror_dir(mirror_dir: &Path) -> io::Result<PathBuf> {
+    verify_not_link_dir(
+        mirror_dir,
+        "Drive mirror directory cannot be a symlink or junction.",
+    )?;
+    mirror_dir.canonicalize()
+}
+
+fn verify_state_file_not_link(state_path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(state_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || is_link(state_path, &meta) || !meta.is_file() {
+                return Err(invalid_mirror_path(
+                    "Drive sync state file cannot be a symlink, junction, or directory.",
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn validate_rel_path(rel: &str, allow_empty: bool) -> io::Result<()> {
+    if rel.is_empty() {
+        return if allow_empty {
+            Ok(())
+        } else {
+            Err(invalid_mirror_path("Empty relative mirror path."))
+        };
+    }
+    if rel.contains('\\') {
+        return Err(invalid_mirror_path(format!(
+            "Invalid relative mirror path: {rel:?}"
+        )));
+    }
+    for segment in rel.split('/') {
+        if !is_safe_segment(segment) {
+            return Err(invalid_mirror_path(format!(
+                "Unsafe relative mirror segment: {segment:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_internal_staging_dir(rel: &str) -> bool {
+    rel.starts_with(".drive-sync-move-")
+        && !rel.contains(['/', '\\', '\0'])
+        && rel != "."
+        && rel != ".."
+}
+
+fn ensure_confined_dir(mirror_dir: &Path, rel_dir: &str) -> io::Result<PathBuf> {
+    validate_rel_path(rel_dir, true)?;
+    let canonical_mirror = verify_mirror_dir(mirror_dir)?;
+    if rel_dir.is_empty() {
+        return Ok(canonical_mirror);
+    }
+
+    let mut cur = mirror_dir.to_path_buf();
+    for segment in rel_dir.split('/') {
+        cur.push(segment);
+        match fs::symlink_metadata(&cur) {
+            Ok(_) => {
+                verify_not_link_dir(&cur, "Symlinks and junctions are not allowed inside the Drive mirror.")?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                match fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+                verify_not_link_dir(
+                    &cur,
+                    "Symlinks and junctions are not allowed inside the Drive mirror.",
+                )?;
+            }
+            Err(err) => return Err(err),
+        }
+        let canonical_cur = cur.canonicalize()?;
+        if canonical_cur == canonical_mirror || !canonical_cur.starts_with(&canonical_mirror) {
+            return Err(invalid_mirror_path("Path escapes the Drive mirror directory."));
+        }
+    }
+    cur.canonicalize()
+}
+
+fn resolve_confined_existing_dir(
+    mirror_dir: &Path,
+    rel_dir: &str,
+    allow_staging: bool,
+) -> io::Result<Option<PathBuf>> {
+    if allow_staging && is_internal_staging_dir(rel_dir) {
+        let canonical_mirror = verify_mirror_dir(mirror_dir)?;
+        let cur = mirror_dir.join(rel_dir);
+        match fs::symlink_metadata(&cur) {
+            Ok(_) => {
+                verify_not_link_dir(&cur, "Symlinks and junctions are not allowed inside the Drive mirror.")?;
+                let canonical = cur.canonicalize()?;
+                if canonical == canonical_mirror || !canonical.starts_with(&canonical_mirror) {
+                    return Err(invalid_mirror_path("Path escapes the Drive mirror directory."));
+                }
+                return Ok(Some(canonical));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
+
+    validate_rel_path(rel_dir, true)?;
+    let canonical_mirror = verify_mirror_dir(mirror_dir)?;
+    if rel_dir.is_empty() {
+        return Ok(Some(canonical_mirror));
+    }
+
+    let mut cur = mirror_dir.to_path_buf();
+    for segment in rel_dir.split('/') {
+        cur.push(segment);
+        match fs::symlink_metadata(&cur) {
+            Ok(_) => {
+                verify_not_link_dir(&cur, "Symlinks and junctions are not allowed inside the Drive mirror.")?;
+                let canonical = cur.canonicalize()?;
+                if canonical == canonical_mirror || !canonical.starts_with(&canonical_mirror) {
+                    return Err(invalid_mirror_path("Path escapes the Drive mirror directory."));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(Some(cur.canonicalize()?))
+}
+
+fn read_local_file_confined(mirror_dir: &Path, rel_path: &str) -> io::Result<Option<LocalFile>> {
+    validate_rel_path(rel_path, false)?;
+    let canonical_mirror = verify_mirror_dir(mirror_dir)?;
+    let (parent_rel, leaf_name) = rel_path.rsplit_once('/').unwrap_or(("", rel_path));
+    let Some(canonical_parent) = resolve_confined_existing_dir(mirror_dir, parent_rel, false)? else {
+        return Ok(None);
+    };
+    let leaf = canonical_parent.join(leaf_name);
+    let meta = match fs::symlink_metadata(&leaf) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || is_link(&leaf, &meta) || !meta.is_file() {
+        return Err(invalid_mirror_path(
+            "Target note inside Drive mirror cannot be a symlink, junction, or directory.",
+        ));
+    }
+    let canonical_leaf = leaf.canonicalize()?;
+    if canonical_leaf == canonical_mirror || !canonical_leaf.starts_with(&canonical_mirror) {
+        return Err(invalid_mirror_path("Path escapes the Drive mirror directory."));
+    }
+    let bytes = fs::read(&canonical_leaf)?;
+    let sha256 = hash_revision(&bytes);
+    Ok(Some(LocalFile { bytes, sha256 }))
+}
+
+fn confined_atomic_write(mirror_dir: &Path, rel_path: &str, bytes: &[u8]) -> io::Result<()> {
+    validate_rel_path(rel_path, false)?;
+    let canonical_mirror = verify_mirror_dir(mirror_dir)?;
+    let (parent_rel, leaf_name) = rel_path.rsplit_once('/').unwrap_or(("", rel_path));
+    let canonical_parent = ensure_confined_dir(mirror_dir, parent_rel)?;
+    if parent_rel.is_empty() {
+        if canonical_parent != canonical_mirror {
+            return Err(invalid_mirror_path("Path escapes the Drive mirror directory."));
+        }
+    } else if canonical_parent == canonical_mirror || !canonical_parent.starts_with(&canonical_mirror) {
+        return Err(invalid_mirror_path("Path escapes the Drive mirror directory."));
+    }
+
+    let dest = canonical_parent.join(leaf_name);
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() || is_link(&dest, &meta) || meta.is_dir() {
+            return Err(invalid_mirror_path(
+                "Destination inside Drive mirror cannot be a symlink, junction, or directory.",
+            ));
+        }
+    }
+
+    let mut temp = tempfile::Builder::new()
+        .prefix(".drive-sync-")
+        .suffix(".tmp")
+        .tempfile_in(&canonical_parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+
+    // Re-verify confinement right before persisting.
+    let rechecked_parent = ensure_confined_dir(mirror_dir, parent_rel)?;
+    if rechecked_parent != canonical_parent {
+        return Err(invalid_mirror_path(
+            "Drive mirror parent changed while writing.",
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() || is_link(&dest, &meta) || meta.is_dir() {
+            return Err(invalid_mirror_path(
+                "Destination inside Drive mirror became a symlink, junction, or directory.",
+            ));
+        }
+    }
+    temp.persist(&dest).map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn confined_remove_file(mirror_dir: &Path, rel_path: &str) -> io::Result<()> {
+    validate_rel_path(rel_path, false)?;
+    let canonical_mirror = verify_mirror_dir(mirror_dir)?;
+    let (parent_rel, leaf_name) = rel_path.rsplit_once('/').unwrap_or(("", rel_path));
+    let Some(canonical_parent) = resolve_confined_existing_dir(mirror_dir, parent_rel, false)? else {
+        return Ok(());
+    };
+    let leaf = canonical_parent.join(leaf_name);
+    match fs::symlink_metadata(&leaf) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || is_link(&leaf, &meta) || !meta.is_file() {
+                return Err(invalid_mirror_path(
+                    "Cannot delete symlink, junction, or directory via file deletion.",
+                ));
+            }
+            let canonical_leaf = leaf.canonicalize()?;
+            if canonical_leaf == canonical_mirror || !canonical_leaf.starts_with(&canonical_mirror) {
+                return Err(invalid_mirror_path("Path escapes the Drive mirror directory."));
+            }
+            fs::remove_file(&canonical_leaf)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn confined_remove_dir(mirror_dir: &Path, rel_dir: &str) -> io::Result<()> {
+    validate_rel_path(rel_dir, false)?;
+    let canonical_mirror = verify_mirror_dir(mirror_dir)?;
+    let Some(canonical_dir) = resolve_confined_existing_dir(mirror_dir, rel_dir, false)? else {
+        return Ok(());
+    };
+    if canonical_dir == canonical_mirror || !canonical_dir.starts_with(&canonical_mirror) {
+        return Err(invalid_mirror_path("Path escapes the Drive mirror directory."));
+    }
+    fs::remove_dir(&canonical_dir)
+}
+
+fn confined_move_dir_allow_staging(
+    mirror_dir: &Path,
+    old_rel: &str,
+    new_rel: &str,
+) -> io::Result<bool> {
+    if !is_internal_staging_dir(old_rel) {
+        validate_rel_path(old_rel, false)?;
+    }
+    if !is_internal_staging_dir(new_rel) {
+        validate_rel_path(new_rel, false)?;
+    }
+    if old_rel == new_rel {
+        return Ok(true);
+    }
+
+    let canonical_mirror = verify_mirror_dir(mirror_dir)?;
+    let Some(canonical_old) = resolve_confined_existing_dir(mirror_dir, old_rel, true)? else {
+        return Ok(false);
+    };
+    if canonical_old == canonical_mirror || !canonical_old.starts_with(&canonical_mirror) {
+        return Err(invalid_mirror_path("Source folder escapes the Drive mirror directory."));
+    }
+
+    let (canonical_new_parent, new_leaf) = if is_internal_staging_dir(new_rel) {
+        (canonical_mirror.clone(), new_rel)
+    } else {
+        let (new_parent_rel, new_leaf) = new_rel.rsplit_once('/').unwrap_or(("", new_rel));
+        let parent = ensure_confined_dir(mirror_dir, new_parent_rel)?;
+        (parent, new_leaf)
+    };
+
+    let target = canonical_new_parent.join(new_leaf);
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() || is_link(&target, &meta) || !meta.is_dir() {
+            return Err(invalid_mirror_path(
+                "Target folder inside Drive mirror cannot be a symlink, junction, or file.",
+            ));
+        }
+    }
+
+    match fs::rename(&canonical_old, &target) {
+        Ok(()) => Ok(true),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::AlreadyExists
+                    | io::ErrorKind::DirectoryNotEmpty
+                    | io::ErrorKind::PermissionDenied
+            ) && target.is_dir()
+                && !old_rel.eq_ignore_ascii_case(new_rel) =>
+        {
+            merge_confined_dirs(&canonical_mirror, &canonical_old, &target)?;
+            Ok(true)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn merge_confined_dirs(canonical_mirror: &Path, src: &Path, dst: &Path) -> io::Result<()> {
+    verify_not_link_dir(src, "Symlinks and junctions are not allowed inside the Drive mirror.")?;
+    verify_not_link_dir(dst, "Symlinks and junctions are not allowed inside the Drive mirror.")?;
+    let canonical_src = src.canonicalize()?;
+    let canonical_dst = dst.canonicalize()?;
+    if !canonical_src.starts_with(canonical_mirror)
+        || !canonical_dst.starts_with(canonical_mirror)
+    {
+        return Err(invalid_mirror_path("Path escapes the Drive mirror directory."));
+    }
+
+    for entry in fs::read_dir(&canonical_src)? {
+        let entry = entry?;
+        let src_child = entry.path();
+        let meta = fs::symlink_metadata(&src_child)?;
+        if meta.file_type().is_symlink() || is_link(&src_child, &meta) {
+            return Err(invalid_mirror_path(
+                "Symlinks and junctions are not allowed inside the Drive mirror.",
+            ));
+        }
+        let dst_child = canonical_dst.join(entry.file_name());
+        if let Ok(dst_meta) = fs::symlink_metadata(&dst_child) {
+            if dst_meta.file_type().is_symlink() || is_link(&dst_child, &dst_meta) {
+                return Err(invalid_mirror_path(
+                    "Symlinks and junctions are not allowed inside the Drive mirror.",
+                ));
+            }
+            if meta.is_dir() && dst_meta.is_dir() {
+                merge_confined_dirs(canonical_mirror, &src_child, &dst_child)?;
+            }
+        } else {
+            fs::rename(&src_child, &dst_child)?;
+        }
+    }
+    let _ = fs::remove_dir(&canonical_src);
+    Ok(())
+}
+
 fn load_sync_state(path: &Path) -> io::Result<SyncState> {
+    verify_state_file_not_link(path)?;
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
             io::Error::new(
@@ -1255,26 +2168,22 @@ fn load_sync_state(path: &Path) -> io::Result<SyncState> {
     }
 }
 
-fn save_sync_state(path: &Path, state: &SyncState) -> io::Result<()> {
+fn save_sync_state(mirror_dir: &Path, state: &SyncState) -> io::Result<()> {
+    let canonical_mirror = verify_mirror_dir(mirror_dir)?;
+    let state_path = canonical_mirror.join(STATE_FILE_NAME);
+    verify_state_file_not_link(&state_path)?;
     let mut json = serde_json::to_vec_pretty(state)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     json.push(b'\n');
-    atomic_write(path, &json)
-}
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    fs::create_dir_all(parent)?;
     let mut temp = tempfile::Builder::new()
         .prefix(".drive-sync-")
         .suffix(".tmp")
-        .tempfile_in(parent)?;
-    temp.write_all(bytes)?;
+        .tempfile_in(&canonical_mirror)?;
+    temp.write_all(&json)?;
     temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|err| err.error)?;
+    verify_state_file_not_link(&state_path)?;
+    temp.persist(&state_path).map_err(|err| err.error)?;
     Ok(())
 }
 
@@ -1301,12 +2210,41 @@ fn is_valid_note_name(name: &str) -> bool {
 }
 
 fn is_safe_segment(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains('\0')
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.starts_with(['.', ' '])
+        || name.ends_with(['.', ' '])
+        || name.contains(['/', '\\', '\0', ':', '<', '>', '"', '|', '?', '*'])
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let is_device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|rest| {
+            matches!(
+                rest,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    });
+    if is_device {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(part)), None) if part == OsStr::new(name)
+    )
 }
 
 fn note_mime_type(name: &str) -> &'static str {
@@ -1321,16 +2259,19 @@ fn note_mime_type(name: &str) -> &'static str {
     }
 }
 
-fn random_boundary() -> io::Result<String> {
+fn random_hex_id() -> io::Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|err| io::Error::other(format!("OS RNG failed: {err}")))?;
-    let mut hex = String::with_capacity(42);
-    hex.push_str("notes-");
+    let mut hex = String::with_capacity(32);
     for byte in bytes {
         use std::fmt::Write as _;
         let _ = write!(hex, "{byte:02x}");
     }
     Ok(hex)
+}
+
+fn random_boundary() -> io::Result<String> {
+    Ok(format!("notes-{}", random_hex_id()?))
 }
 
 fn escape_drive_query(input: &str) -> String {
@@ -1513,6 +2454,24 @@ mod tests {
             Self::record_change_locked(&mut st, item);
         }
 
+        fn remote_move_or_rename(
+            &self,
+            item_id: &str,
+            new_parent_id: Option<&str>,
+            new_name: &str,
+        ) {
+            let mut st = self.state.lock().unwrap();
+            let seq = st.next_seq;
+            let entry = st.entries.get_mut(item_id).unwrap();
+            if let Some(pid) = new_parent_id {
+                entry.item.parent_id = Some(pid.to_string());
+            }
+            entry.item.name = new_name.to_string();
+            entry.item.modified_time = Some(format!("t-{seq}"));
+            let item = entry.item.clone();
+            Self::record_change_locked(&mut st, item);
+        }
+
         fn get_file_by_path(&self, root_id: &str, rel_path: &str) -> Option<MockEntry> {
             let st = self.state.lock().unwrap();
             let mut parts = rel_path.split('/').peekable();
@@ -1543,7 +2502,7 @@ mod tests {
             let mut st = self.state.lock().unwrap();
             if let Some(hint) = hint_id {
                 if let Some(entry) = st.entries.get(hint) {
-                    if !entry.item.trashed && entry.item.is_folder {
+                    if !entry.item.trashed && entry.item.is_folder && entry.item.name == name {
                         return Ok(hint.to_string());
                     }
                 }
@@ -1902,5 +2861,774 @@ mod tests {
                 .content,
             b"local v2"
         );
+    }
+
+    #[test]
+    fn b2_rejects_windows_drive_prefixes_and_unsafe_segments() {
+        for unsafe_name in [
+            "",
+            ".",
+            "..",
+            ".hidden.md",
+            " leading-space.md",
+            "trailing-space.md ",
+            "trailing-dot.",
+            "C:drive.md",
+            "D:folder",
+            "bad/slash.md",
+            "bad\\backslash.md",
+            "bad\0nul.md",
+            "bad<angle>.md",
+            "bad|pipe.md",
+            "bad?q.md",
+            "bad*star.md",
+            "line\nctrl.md",
+            "CON.md",
+            "nul.txt",
+            "COM1",
+        ] {
+            assert!(
+                !is_safe_segment(unsafe_name),
+                "expected {unsafe_name:?} to be rejected"
+            );
+        }
+
+        for safe_name in ["Note.md", "meeting (conflict).md", "Work-Q1_2026", "a.txt"] {
+            assert!(
+                is_safe_segment(safe_name),
+                "expected {safe_name:?} to be accepted"
+            );
+        }
+
+        // Unsafe remote file/folder names must never be written to mirror_dir.
+        let dir = tempfile::tempdir().unwrap();
+        let api = MockDriveApi::new();
+        let root_id = api.find_or_create_root_folder("Notes", None).unwrap();
+        api.seed_file(&root_id, "C:escape.md", b"evil");
+        api.seed_folder(&root_id, "D:bad");
+        api.seed_file(&root_id, "good.md", b"ok");
+
+        let report = sync_once(&api, dir.path(), "Notes", None).unwrap();
+        assert_eq!(report.pulled, 1);
+        assert_eq!(fs::read(dir.path().join("good.md")).unwrap(), b"ok");
+        assert!(!dir.path().join("C:escape.md").exists());
+        assert!(!dir.path().join("D:bad").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b2_rejects_symlink_escape_for_mirror_parent_dir_and_target() {
+        use std::os::unix::fs::symlink;
+
+        // 1. Mirror directory itself is a symlink -> rejected.
+        let outside = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let linked_mirror = base.path().join("mirror-link");
+        symlink(outside.path(), &linked_mirror).unwrap();
+        let api = MockDriveApi::new();
+        let err = sync_once(&api, &linked_mirror, "Notes", None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // 2. Existing subdirectory inside mirror is a symlink -> remote pull refuses to write through it.
+        let mirror = base.path().join("real-mirror");
+        fs::create_dir_all(&mirror).unwrap();
+        symlink(outside.path(), mirror.join("Sub")).unwrap();
+        let sub_id = api.find_or_create_root_folder("Notes", None).unwrap();
+        let remote_sub = api.seed_folder(&sub_id, "Sub");
+        api.seed_file(&remote_sub, "secret.md", b"pwned");
+
+        let err = sync_once(&api, &mirror, "Notes", None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!outside.path().join("secret.md").exists());
+
+        // 3. Target note file is a symlink -> remote overwrite refuses to follow it.
+        let mirror2 = base.path().join("real-mirror-2");
+        fs::create_dir_all(&mirror2).unwrap();
+        let target_outside = outside.path().join("victim.md");
+        fs::write(&target_outside, b"original").unwrap();
+        let api2 = MockDriveApi::new();
+        let root2 = api2.find_or_create_root_folder("Notes", None).unwrap();
+        let file_id = api2.seed_file(&root2, "note.md", b"v1");
+        sync_once(&api2, &mirror2, "Notes", None).unwrap();
+
+        fs::remove_file(mirror2.join("note.md")).unwrap();
+        symlink(&target_outside, mirror2.join("note.md")).unwrap();
+        api2.remote_update(&file_id, b"overwritten");
+
+        let err = sync_once(&api2, &mirror2, "Notes", None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&target_outside).unwrap(), b"original");
+    }
+
+    struct RacingDriveApi<'a> {
+        inner: &'a MockDriveApi,
+        on_download: Mutex<Option<Box<dyn FnMut(&str) + Send + 'a>>>,
+    }
+
+    impl<'a> RacingDriveApi<'a> {
+        fn new(inner: &'a MockDriveApi, hook: impl FnMut(&str) + Send + 'a) -> Self {
+            Self {
+                inner,
+                on_download: Mutex::new(Some(Box::new(hook))),
+            }
+        }
+    }
+
+    impl DriveApi for RacingDriveApi<'_> {
+        fn find_or_create_root_folder(&self, name: &str, hint_id: Option<&str>) -> io::Result<String> {
+            self.inner.find_or_create_root_folder(name, hint_id)
+        }
+        fn list_children(&self, folder_id: &str) -> io::Result<Vec<RemoteItem>> {
+            self.inner.list_children(folder_id)
+        }
+        fn get_start_page_token(&self) -> io::Result<String> {
+            self.inner.get_start_page_token()
+        }
+        fn list_changes(&self, page_token: &str) -> io::Result<(Vec<RemoteItem>, String)> {
+            self.inner.list_changes(page_token)
+        }
+        fn download_file(&self, file_id: &str) -> io::Result<Vec<u8>> {
+            let bytes = self.inner.download_file(file_id)?;
+            if let Some(mut hook) = self.on_download.lock().unwrap().take() {
+                hook(file_id);
+            }
+            Ok(bytes)
+        }
+        fn create_folder(&self, parent_id: &str, name: &str) -> io::Result<RemoteItem> {
+            self.inner.create_folder(parent_id, name)
+        }
+        fn create_file(&self, parent_id: &str, name: &str, content: &[u8]) -> io::Result<RemoteItem> {
+            self.inner.create_file(parent_id, name, content)
+        }
+        fn update_file(&self, file_id: &str, content: &[u8]) -> io::Result<RemoteItem> {
+            self.inner.update_file(file_id, content)
+        }
+        fn trash_file(&self, file_id: &str) -> io::Result<()> {
+            self.inner.trash_file(file_id)
+        }
+    }
+
+    #[test]
+    fn b3_concurrent_local_save_during_download_preserves_conflict_under_lock() {
+        let vault_root = tempfile::tempdir().unwrap();
+        let mirror_dir = vault_root.path().join("Drive");
+        let api = MockDriveApi::new();
+        let root_id = api.find_or_create_root_folder("Notes", None).unwrap();
+        let file_id = api.seed_file(&root_id, "shared.md", b"v1");
+
+        sync_once_with_options(&api, &mirror_dir, "Notes", None, Some(vault_root.path()), None)
+            .unwrap();
+
+        api.remote_update(&file_id, b"remote v2");
+
+        // Simulate NotesApp/notes-mcp acquiring the vault write lock and saving while download_file is in flight.
+        let mirror_clone = mirror_dir.clone();
+        let vault_clone = vault_root.path().to_path_buf();
+        let racing_api = RacingDriveApi::new(&api, move |_| {
+            let _lock = lock_vault_writes(&vault_clone).unwrap();
+            fs::write(mirror_clone.join("shared.md"), b"concurrent local save").unwrap();
+        });
+
+        let report = sync_once_with_options(
+            &racing_api,
+            &mirror_dir,
+            "Notes",
+            None,
+            Some(vault_root.path()),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(report.conflicts, 1);
+        assert_eq!(report.pulled, 0);
+        assert_eq!(fs::read(mirror_dir.join("shared.md")).unwrap(), b"remote v2");
+        assert_eq!(
+            fs::read(mirror_dir.join("shared (conflict).md")).unwrap(),
+            b"concurrent local save"
+        );
+        assert_eq!(
+            api.get_file_by_path(&root_id, "shared (conflict).md")
+                .unwrap()
+                .content,
+            b"concurrent local save"
+        );
+    }
+
+    struct TrashRaceDriveApi<'a> {
+        inner: &'a MockDriveApi,
+        on_list_changes: Mutex<Option<Box<dyn FnMut() + Send + 'a>>>,
+    }
+
+    impl<'a> TrashRaceDriveApi<'a> {
+        fn new(inner: &'a MockDriveApi, hook: impl FnMut() + Send + 'a) -> Self {
+            Self {
+                inner,
+                on_list_changes: Mutex::new(Some(Box::new(hook))),
+            }
+        }
+    }
+
+    impl DriveApi for TrashRaceDriveApi<'_> {
+        fn find_or_create_root_folder(&self, name: &str, hint_id: Option<&str>) -> io::Result<String> {
+            self.inner.find_or_create_root_folder(name, hint_id)
+        }
+        fn list_children(&self, folder_id: &str) -> io::Result<Vec<RemoteItem>> {
+            self.inner.list_children(folder_id)
+        }
+        fn get_start_page_token(&self) -> io::Result<String> {
+            self.inner.get_start_page_token()
+        }
+        fn list_changes(&self, page_token: &str) -> io::Result<(Vec<RemoteItem>, String)> {
+            let res = self.inner.list_changes(page_token)?;
+            if let Some(mut hook) = self.on_list_changes.lock().unwrap().take() {
+                hook();
+            }
+            Ok(res)
+        }
+        fn download_file(&self, file_id: &str) -> io::Result<Vec<u8>> {
+            self.inner.download_file(file_id)
+        }
+        fn create_folder(&self, parent_id: &str, name: &str) -> io::Result<RemoteItem> {
+            self.inner.create_folder(parent_id, name)
+        }
+        fn create_file(&self, parent_id: &str, name: &str, content: &[u8]) -> io::Result<RemoteItem> {
+            self.inner.create_file(parent_id, name, content)
+        }
+        fn update_file(&self, file_id: &str, content: &[u8]) -> io::Result<RemoteItem> {
+            self.inner.update_file(file_id, content)
+        }
+        fn trash_file(&self, file_id: &str) -> io::Result<()> {
+            self.inner.trash_file(file_id)
+        }
+    }
+
+    #[test]
+    fn b3_concurrent_local_save_during_remote_trash_keeps_and_pushes_note() {
+        let vault_root = tempfile::tempdir().unwrap();
+        let mirror_dir = vault_root.path().join("Drive");
+        let api = MockDriveApi::new();
+        let root_id = api.find_or_create_root_folder("Notes", None).unwrap();
+        let file_id = api.seed_file(&root_id, "vital.md", b"v1");
+
+        sync_once_with_options(&api, &mirror_dir, "Notes", None, Some(vault_root.path()), None)
+            .unwrap();
+
+        api.remote_trash(&file_id);
+
+        // User saves a new revision while list_changes was in flight.
+        let mirror_clone = mirror_dir.clone();
+        let vault_clone = vault_root.path().to_path_buf();
+        let racing_api = TrashRaceDriveApi::new(&api, move || {
+            let _lock = lock_vault_writes(&vault_clone).unwrap();
+            fs::write(mirror_clone.join("vital.md"), b"new local edit").unwrap();
+        });
+
+        let report = sync_once_with_options(
+            &racing_api,
+            &mirror_dir,
+            "Notes",
+            None,
+            Some(vault_root.path()),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(report.deleted_local, 0);
+        assert_eq!(report.pushed, 1);
+        assert_eq!(
+            fs::read(mirror_dir.join("vital.md")).unwrap(),
+            b"new local edit"
+        );
+        assert_eq!(
+            api.get_file_by_path(&root_id, "vital.md").unwrap().content,
+            b"new local edit"
+        );
+    }
+
+    #[test]
+    fn b5_self_echo_does_not_resurrect_deleted_or_renamed_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = MockDriveApi::new();
+        let root_id = api.find_or_create_root_folder("Notes", None).unwrap();
+
+        // Sync 1: push two new local files; MockDriveApi's start_page_token was captured
+        // before the uploads so Sync 2's changes.list will emit self-echo events for both!
+        fs::write(dir.path().join("ephemeral.md"), b"delete me soon").unwrap();
+        fs::write(dir.path().join("old-name.md"), b"rename me").unwrap();
+        let r1 = sync_once(&api, dir.path(), "Notes", None).unwrap();
+        assert_eq!(r1.pushed, 2);
+
+        // Locally delete one and rename the other right after Sync 1.
+        fs::remove_file(dir.path().join("ephemeral.md")).unwrap();
+        fs::rename(dir.path().join("old-name.md"), dir.path().join("new-name.md")).unwrap();
+
+        // Sync 2: self-echoes must NOT resurrect `ephemeral.md` or `old-name.md`.
+        let r2 = sync_once(&api, dir.path(), "Notes", None).unwrap();
+        assert_eq!(r2.pulled, 0);
+        assert_eq!(r2.deleted_remote, 2);
+        assert_eq!(r2.pushed, 1);
+
+        assert!(!dir.path().join("ephemeral.md").exists());
+        assert!(!dir.path().join("old-name.md").exists());
+        assert_eq!(fs::read(dir.path().join("new-name.md")).unwrap(), b"rename me");
+        assert!(api.get_file_by_path(&root_id, "ephemeral.md").is_none());
+        assert!(api.get_file_by_path(&root_id, "old-name.md").is_none());
+        assert_eq!(
+            api.get_file_by_path(&root_id, "new-name.md").unwrap().content,
+            b"rename me"
+        );
+    }
+
+    #[test]
+    fn b5_genuine_remote_edit_after_local_delete_still_pulls() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = MockDriveApi::new();
+        let root_id = api.find_or_create_root_folder("Notes", None).unwrap();
+
+        fs::write(dir.path().join("note.md"), b"v1").unwrap();
+        sync_once(&api, dir.path(), "Notes", None).unwrap();
+        let remote_id = api.get_file_by_path(&root_id, "note.md").unwrap().item.id;
+
+        // Deleted locally, genuinely updated remotely -> should pull the new remote edit.
+        fs::remove_file(dir.path().join("note.md")).unwrap();
+        api.remote_update(&remote_id, b"v2 from phone");
+
+        let r2 = sync_once(&api, dir.path(), "Notes", None).unwrap();
+        assert_eq!(r2.pulled, 1);
+        assert_eq!(r2.deleted_remote, 0);
+        assert_eq!(fs::read(dir.path().join("note.md")).unwrap(), b"v2 from phone");
+    }
+
+    #[test]
+    fn b6_remote_folder_rename_and_move_updates_local_tree_and_descendant_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = MockDriveApi::new();
+        let root_id = api.find_or_create_root_folder("Notes", None).unwrap();
+        let work_id = api.seed_folder(&root_id, "Work");
+        let q1_id = api.seed_folder(&work_id, "Q1");
+        let roadmap_id = api.seed_file(&q1_id, "roadmap.md", b"initial");
+
+        sync_once(&api, dir.path(), "Notes", None).unwrap();
+        assert_eq!(fs::read(dir.path().join("Work/Q1/roadmap.md")).unwrap(), b"initial");
+
+        // Remote renames Work -> Projects, creates Archive, and moves Q1 into Archive/Q1.
+        api.remote_move_or_rename(&work_id, Some(&root_id), "Projects");
+        let archive_id = api.seed_folder(&root_id, "Archive");
+        api.remote_move_or_rename(&q1_id, Some(&archive_id), "Q1-2026");
+
+        let r2 = sync_once(&api, dir.path(), "Notes", None).unwrap();
+        assert_eq!(r2.deleted_remote, 0);
+        assert_eq!(r2.pulled, 0);
+        assert!(!dir.path().join("Work").exists());
+        assert!(dir.path().join("Projects").is_dir());
+        assert_eq!(
+            fs::read(dir.path().join("Archive/Q1-2026/roadmap.md")).unwrap(),
+            b"initial"
+        );
+
+        // Subsequent local edit at the moved path must update the existing remote file ID.
+        fs::write(dir.path().join("Archive/Q1-2026/roadmap.md"), b"updated locally").unwrap();
+        let r3 = sync_once(&api, dir.path(), "Notes", None).unwrap();
+        assert_eq!(r3.pushed, 1);
+        assert_eq!(api.download_file(&roadmap_id).unwrap(), b"updated locally");
+    }
+
+    #[test]
+    fn b6_remote_folder_swap_handles_cycle_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = MockDriveApi::new();
+        let root_id = api.find_or_create_root_folder("Notes", None).unwrap();
+        let a_id = api.seed_folder(&root_id, "Alpha");
+        let b_id = api.seed_folder(&root_id, "Beta");
+        api.seed_file(&a_id, "a.md", b"from alpha");
+        api.seed_file(&b_id, "b.md", b"from beta");
+
+        sync_once(&api, dir.path(), "Notes", None).unwrap();
+
+        api.remote_move_or_rename(&a_id, Some(&root_id), "Beta");
+        api.remote_move_or_rename(&b_id, Some(&root_id), "Alpha");
+
+        let r2 = sync_once(&api, dir.path(), "Notes", None).unwrap();
+        assert_eq!(r2.deleted_remote, 0);
+        assert_eq!(fs::read(dir.path().join("Beta/a.md")).unwrap(), b"from alpha");
+        assert_eq!(fs::read(dir.path().join("Alpha/b.md")).unwrap(), b"from beta");
+    }
+
+    fn spawn_mock_drive_http_server(
+        handler: impl Fn(&str, &str, &[u8]) -> Option<(u16, String)> + Send + Sync + 'static,
+    ) -> (String, std::sync::Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let header_end = loop {
+                            let n = match stream.read(&mut tmp) {
+                                Ok(0) | Err(_) => break None,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                        };
+                        let Some(header_end) = header_end else {
+                            continue;
+                        };
+                        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let content_len: usize = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        while buf.len() < header_end + content_len {
+                            let n = match stream.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let first_line = headers.lines().next().unwrap_or("");
+                        let mut parts = first_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let target = parts.next().unwrap_or("");
+                        let body = &buf[header_end..buf.len().min(header_end + content_len)];
+
+                        if let Some((status, resp_body)) = handler(method, target, body) {
+                            let reason = match status {
+                                200 => "OK",
+                                404 => "Not Found",
+                                503 => "Service Unavailable",
+                                _ => "Error",
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                resp_body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        // When handler returns None, drop stream without responding to simulate timeout/EOF.
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        (format!("http://{addr}"), stop, handle)
+    }
+
+    #[test]
+    fn b7_http_create_folder_and_file_are_idempotent_across_retry_after_timeout() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Default)]
+        struct ServerState {
+            folder_posts: usize,
+            file_posts: usize,
+            created_folder_id: Option<String>,
+            created_folder_create_id: Option<String>,
+            created_file_id: Option<String>,
+            created_file_create_id: Option<String>,
+            created_file_content: Vec<u8>,
+        }
+
+        let server_state = Arc::new(Mutex::new(ServerState::default()));
+        let state_ref = Arc::clone(&server_state);
+        let query_count = Arc::new(AtomicUsize::new(0));
+        let query_ref = Arc::clone(&query_count);
+
+        let (base_url, stop, handle) = spawn_mock_drive_http_server(move |method, target, body| {
+            let mut st = state_ref.lock().unwrap();
+            if method == "POST" && target.starts_with("/drive/v3/files") {
+                st.folder_posts += 1;
+                let json: serde_json::Value = serde_json::from_slice(body).unwrap();
+                st.created_folder_id = Some("fld-1".to_string());
+                st.created_folder_create_id = json["appProperties"][CREATE_ID_PROPERTY]
+                    .as_str()
+                    .map(str::to_string);
+                // Simulate connection drop AFTER server committed the create.
+                return None;
+            }
+            if method == "POST" && target.starts_with("/upload/drive/v3/files") {
+                st.file_posts += 1;
+                let text = String::from_utf8_lossy(body);
+                if let Some(idx) = text.find("gpuiNotesCreateId") {
+                    let rest = &text[idx..];
+                    if let Some(val_start) = rest.find(":\"").map(|i| i + 2) {
+                        if let Some(val_end) = rest[val_start..].find('"') {
+                            st.created_file_create_id =
+                                Some(rest[val_start..val_start + val_end].to_string());
+                        }
+                    }
+                }
+                if let Some(content_pos) = text.find("text/markdown; charset=utf-8\r\n\r\n") {
+                    let after = &body[content_pos + "text/markdown; charset=utf-8\r\n\r\n".len()..];
+                    if let Some(end) = after.windows(4).position(|w| w == b"\r\n--") {
+                        st.created_file_content = after[..end].to_vec();
+                    }
+                }
+                st.created_file_id = Some("fil-1".to_string());
+                // Simulate 503 after server committed the multipart upload.
+                return Some((503, r#"{"error":{"message":"backend timeout"}}"#.to_string()));
+            }
+            if method == "GET" && target.starts_with("/drive/v3/files/fil-1?alt=media") {
+                let text = String::from_utf8_lossy(&st.created_file_content).to_string();
+                return Some((200, text));
+            }
+            if method == "GET" && target.starts_with("/drive/v3/files?") {
+                query_ref.fetch_add(1, Ordering::Relaxed);
+                let decoded: String = url::form_urlencoded::parse(target.split_once('?').unwrap().1.as_bytes())
+                    .find(|(k, _)| k == "q")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                if let Some(cid) = &st.created_folder_create_id {
+                    if decoded.contains(cid) {
+                        return Some((
+                            200,
+                            serde_json::json!({
+                                "files": [{
+                                    "id": "fld-1",
+                                    "name": "Projects",
+                                    "parents": ["root-1"],
+                                    "mimeType": FOLDER_MIME_TYPE,
+                                    "trashed": false
+                                }]
+                            })
+                            .to_string(),
+                        ));
+                    }
+                }
+                if let Some(cid) = &st.created_file_create_id {
+                    if decoded.contains(cid) {
+                        return Some((
+                            200,
+                            serde_json::json!({
+                                "files": [{
+                                    "id": "fil-1",
+                                    "name": "spec.md",
+                                    "parents": ["fld-1"],
+                                    "mimeType": "text/markdown",
+                                    "trashed": false,
+                                    "md5Checksum": "abc123",
+                                    "modifiedTime": "2026-01-01T00:00:00Z"
+                                }]
+                            })
+                            .to_string(),
+                        ));
+                    }
+                }
+                return Some((200, r#"{"files":[]}"#.to_string()));
+            }
+            Some((404, r#"{"error":{"message":"unexpected"}}"#.to_string()))
+        });
+
+        let api = HttpDriveApi::with_base_urls(
+            "token",
+            format!("{base_url}/drive/v3"),
+            format!("{base_url}/upload/drive/v3"),
+        )
+        .with_retry_delay(Duration::from_millis(5));
+
+        let folder = api.create_folder("root-1", "Projects").unwrap();
+        assert_eq!(folder.id, "fld-1");
+        assert_eq!(folder.name, "Projects");
+
+        let file = api.create_file("fld-1", "spec.md", b"# Spec\n").unwrap();
+        assert_eq!(file.id, "fil-1");
+        assert_eq!(file.name, "spec.md");
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        let st = server_state.lock().unwrap();
+        assert_eq!(st.folder_posts, 1, "create_folder must not issue a second POST");
+        assert_eq!(st.file_posts, 1, "create_file must not issue a second POST");
+        assert!(query_count.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[test]
+    fn b7_http_create_file_retries_normally_when_first_attempt_failed_before_create() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let post_attempts = Arc::new(AtomicUsize::new(0));
+        let post_ref = Arc::clone(&post_attempts);
+
+        let (base_url, stop, handle) = spawn_mock_drive_http_server(move |method, target, _body| {
+            if method == "POST" && target.starts_with("/upload/drive/v3/files") {
+                let attempt = post_ref.fetch_add(1, Ordering::Relaxed);
+                if attempt == 0 {
+                    return Some((503, r#"{"error":{"message":"try again"}}"#.to_string()));
+                }
+                return Some((
+                    200,
+                    serde_json::json!({
+                        "id": "fil-2",
+                        "name": "retry.md",
+                        "parents": ["root-1"],
+                        "mimeType": "text/markdown",
+                        "trashed": false,
+                        "md5Checksum": "def456",
+                        "modifiedTime": "2026-01-01T00:00:00Z"
+                    })
+                    .to_string(),
+                ));
+            }
+            if method == "GET" && target.starts_with("/drive/v3/files?") {
+                return Some((200, r#"{"files":[]}"#.to_string()));
+            }
+            Some((404, r#"{"error":{"message":"unexpected"}}"#.to_string()))
+        });
+
+        let api = HttpDriveApi::with_base_urls(
+            "token",
+            format!("{base_url}/drive/v3"),
+            format!("{base_url}/upload/drive/v3"),
+        )
+        .with_retry_delay(Duration::from_millis(5));
+
+        let created = api.create_file("root-1", "retry.md", b"hello").unwrap();
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert_eq!(created.id, "fil-2");
+        assert_eq!(post_attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn b8_hint_id_with_mismatched_folder_name_is_not_reused() {
+        let (base_url, stop, handle) = spawn_mock_drive_http_server(move |method, target, _body| {
+            if method == "GET" && target.starts_with("/drive/v3/files/old-id?") {
+                return Some((
+                    200,
+                    serde_json::json!({
+                        "id": "old-id",
+                        "name": "OldFolder",
+                        "parents": ["root"],
+                        "mimeType": FOLDER_MIME_TYPE,
+                        "trashed": false
+                    })
+                    .to_string(),
+                ));
+            }
+            if method == "GET" && target.starts_with("/drive/v3/files?") {
+                return Some((
+                    200,
+                    serde_json::json!({
+                        "files": [{
+                            "id": "new-id",
+                            "name": "NewFolder",
+                            "parents": ["root"],
+                            "mimeType": FOLDER_MIME_TYPE,
+                            "trashed": false
+                        }]
+                    })
+                    .to_string(),
+                ));
+            }
+            Some((404, r#"{"error":{"message":"unexpected"}}"#.to_string()))
+        });
+
+        let api = HttpDriveApi::with_base_urls(
+            "token",
+            format!("{base_url}/drive/v3"),
+            format!("{base_url}/upload/drive/v3"),
+        )
+        .with_retry_delay(Duration::from_millis(5));
+
+        let resolved = api
+            .find_or_create_root_folder("NewFolder", Some("old-id"))
+            .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert_eq!(resolved, "new-id");
+    }
+
+    #[test]
+    fn b8_reconnect_with_changed_folder_name_resets_state_even_without_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = MockDriveApi::new();
+        let old_root = api.find_or_create_root_folder("OldNotes", None).unwrap();
+        let new_root = api.find_or_create_root_folder("NewNotes", None).unwrap();
+        api.seed_file(&old_root, "old.md", b"from old");
+        api.seed_file(&new_root, "new.md", b"from new");
+
+        let r1 = sync_once(&api, dir.path(), "OldNotes", None).unwrap();
+        assert_eq!(r1.folder_id, old_root);
+        assert_eq!(fs::read(dir.path().join("old.md")).unwrap(), b"from old");
+
+        // Reconnect custom mirror to a new Drive folder name without a folder_id_hint
+        // (and also verify stale hint is ignored).
+        let r2 = sync_once(&api, dir.path(), "NewNotes", None).unwrap();
+        assert_eq!(r2.folder_id, new_root);
+        assert_eq!(r2.pulled, 1);
+        assert_eq!(r2.pushed, 1); // existing local `old.md` pushed to NewNotes cleanly
+        assert_eq!(fs::read(dir.path().join("new.md")).unwrap(), b"from new");
+        assert_eq!(
+            api.get_file_by_path(&new_root, "old.md").unwrap().content,
+            b"from old"
+        );
+
+        let saved_state = load_sync_state(&dir.path().join(STATE_FILE_NAME)).unwrap();
+        assert_eq!(saved_state.folder_id, new_root);
+        assert_eq!(saved_state.folder_name.as_deref(), Some("NewNotes"));
+    }
+
+    #[test]
+    fn cancel_stops_sync_promptly_without_writing_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = MockDriveApi::new();
+        let root_id = api.find_or_create_root_folder("Notes", None).unwrap();
+        api.seed_file(&root_id, "remote.md", b"hello");
+
+        let cancel = AtomicBool::new(true);
+        let err = sync_once_with_options(&api, dir.path(), "Notes", None, None, Some(&cancel))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(!dir.path().join(STATE_FILE_NAME).exists());
+        assert!(!dir.path().join("remote.md").exists());
+
+        // Mid-sync cancellation while downloading stops before writing state or file.
+        let cancel_mid = AtomicBool::new(false);
+        let cancel_ref = &cancel_mid;
+        let racing_api = RacingDriveApi::new(&api, move |_| {
+            cancel_ref.store(true, Ordering::Relaxed);
+        });
+        let err = sync_once_with_options(
+            &racing_api,
+            dir.path(),
+            "Notes",
+            None,
+            None,
+            Some(&cancel_mid),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(!dir.path().join(STATE_FILE_NAME).exists());
+        assert!(!dir.path().join("remote.md").exists());
     }
 }
