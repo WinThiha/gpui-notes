@@ -1987,16 +1987,17 @@ mod tests {
         let mount1 = root.path().join("synced");
         let mount2 = root.path().join("drive-mirror");
         fs::create_dir_all(&local)?;
-        fs::create_dir_all(&mount1)?;
-        fs::create_dir_all(mount2.join("Private"))?;
-        fs::create_dir_all(mount2.join("pRiVaTe").join("Nested"))?;
+        fs::create_dir_all(mount1.join("pRiVaTe").join("Nested"))?;
+        fs::create_dir_all(mount2.join("Private").join("Nested"))?;
         fs::create_dir_all(mount2.join("Public"))?;
 
         let secret = mount2.join("Private").join("Secret.md");
-        let deep = mount2.join("pRiVaTe").join("Nested").join("Deep.md");
+        let deep = mount2.join("Private").join("Nested").join("Deep.md");
+        let mixed = mount1.join("pRiVaTe").join("Nested").join("Mixed.md");
         let open = mount2.join("Public").join("Open.md");
         fs::write(&secret, "secret")?;
         fs::write(&deep, "deep secret")?;
+        fs::write(&mixed, "mixed case secret")?;
         fs::write(&open, "public")?;
 
         let store = Store::open_with_mounts(
@@ -2009,6 +2010,7 @@ mod tests {
 
         assert!(store.notes[store.index_of(&secret).unwrap()].is_private());
         assert!(store.notes[store.index_of(&deep).unwrap()].is_private());
+        assert!(store.notes[store.index_of(&mixed).unwrap()].is_private());
         assert!(!store.notes[store.index_of(&open).unwrap()].is_private());
         assert!(store.is_private_destination("gpui-notes/Private"));
         assert!(store.is_private_destination("gpui-notes/pRiVaTe/Nested"));
