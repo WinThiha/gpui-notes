@@ -402,18 +402,18 @@ impl DriveApi for HttpDriveApi {
                         item.trashed = true;
                     }
                     items.push(item);
-                } else if change.removed {
-                    if let Some(file_id) = change.file_id.filter(|s| !s.is_empty()) {
-                        items.push(RemoteItem {
-                            id: file_id,
-                            name: String::new(),
-                            parent_id: None,
-                            is_folder: false,
-                            trashed: true,
-                            md5_checksum: None,
-                            modified_time: None,
-                        });
-                    }
+                } else if change.removed
+                    && let Some(file_id) = change.file_id.filter(|s| !s.is_empty())
+                {
+                    items.push(RemoteItem {
+                        id: file_id,
+                        name: String::new(),
+                        parent_id: None,
+                        is_folder: false,
+                        trashed: true,
+                        md5_checksum: None,
+                        modified_time: None,
+                    });
                 }
             }
 
@@ -895,26 +895,26 @@ pub fn sync_once_with_options(
                     continue;
                 }
                 let new_rel = join_rel_path(parent_dir, &item.name);
-                if let Some(old_path) = tracked_id_to_path.get(&item.id).cloned() {
-                    if old_path != new_rel {
-                        check_cancelled(cancel)?;
-                        // Remote file was renamed or moved within the synced subtree.
-                        if let Some(old_entry) = state.files.get(&old_path).cloned() {
-                            let _lock = acquire_write_lock(vault_lock_root)?;
-                            if let Some(cur) = read_local_file_confined(mirror_dir, &old_path)? {
-                                if cur.sha256 == old_entry.local_sha256 {
-                                    confined_remove_file(mirror_dir, &old_path)?;
-                                    local_files.remove(&old_path);
-                                } else {
-                                    local_files.insert(old_path.clone(), cur);
-                                }
-                            } else {
+                if let Some(old_path) = tracked_id_to_path.get(&item.id).cloned()
+                    && old_path != new_rel
+                {
+                    check_cancelled(cancel)?;
+                    // Remote file was renamed or moved within the synced subtree.
+                    if let Some(old_entry) = state.files.get(&old_path).cloned() {
+                        let _lock = acquire_write_lock(vault_lock_root)?;
+                        if let Some(cur) = read_local_file_confined(mirror_dir, &old_path)? {
+                            if cur.sha256 == old_entry.local_sha256 {
+                                confined_remove_file(mirror_dir, &old_path)?;
                                 local_files.remove(&old_path);
+                            } else {
+                                local_files.insert(old_path.clone(), cur);
                             }
+                        } else {
+                            local_files.remove(&old_path);
                         }
-                        state.files.remove(&old_path);
-                        tracked_id_to_path.insert(item.id.clone(), new_rel.clone());
                     }
+                    state.files.remove(&old_path);
+                    tracked_id_to_path.insert(item.id.clone(), new_rel.clone());
                 }
                 remote_events.insert(new_rel, RemoteFileEvent::Updated(item));
             }
@@ -1232,6 +1232,8 @@ pub fn sync_once_with_options(
     Ok(report)
 }
 
+type RemoteFolderChanges = (HashMap<String, String>, Vec<String>, Vec<String>);
+
 #[allow(clippy::too_many_arguments)]
 fn apply_remote_folder_changes(
     mirror_dir: &Path,
@@ -1242,7 +1244,7 @@ fn apply_remote_folder_changes(
     local_files: &mut BTreeMap<String, LocalFile>,
     changes: &[RemoteItem],
     cancel: Option<&AtomicBool>,
-) -> io::Result<(HashMap<String, String>, Vec<String>, Vec<String>)> {
+) -> io::Result<RemoteFolderChanges> {
     let old_id_to_rel: HashMap<String, String> = state
         .folders
         .iter()
@@ -1995,12 +1997,12 @@ fn confined_atomic_write(mirror_dir: &Path, rel_path: &str, bytes: &[u8]) -> io:
     }
 
     let dest = canonical_parent.join(leaf_name);
-    if let Ok(meta) = fs::symlink_metadata(&dest) {
-        if meta.file_type().is_symlink() || is_link(&dest, &meta) || meta.is_dir() {
-            return Err(invalid_mirror_path(
-                "Destination inside Drive mirror cannot be a symlink, junction, or directory.",
-            ));
-        }
+    if let Ok(meta) = fs::symlink_metadata(&dest)
+        && (meta.file_type().is_symlink() || is_link(&dest, &meta) || meta.is_dir())
+    {
+        return Err(invalid_mirror_path(
+            "Destination inside Drive mirror cannot be a symlink, junction, or directory.",
+        ));
     }
 
     let mut temp = tempfile::Builder::new()
@@ -2017,12 +2019,12 @@ fn confined_atomic_write(mirror_dir: &Path, rel_path: &str, bytes: &[u8]) -> io:
             "Drive mirror parent changed while writing.",
         ));
     }
-    if let Ok(meta) = fs::symlink_metadata(&dest) {
-        if meta.file_type().is_symlink() || is_link(&dest, &meta) || meta.is_dir() {
-            return Err(invalid_mirror_path(
-                "Destination inside Drive mirror became a symlink, junction, or directory.",
-            ));
-        }
+    if let Ok(meta) = fs::symlink_metadata(&dest)
+        && (meta.file_type().is_symlink() || is_link(&dest, &meta) || meta.is_dir())
+    {
+        return Err(invalid_mirror_path(
+            "Destination inside Drive mirror became a symlink, junction, or directory.",
+        ));
     }
     temp.persist(&dest).map_err(|err| err.error)?;
     Ok(())
@@ -2098,12 +2100,12 @@ fn confined_move_dir_allow_staging(
     };
 
     let target = canonical_new_parent.join(new_leaf);
-    if let Ok(meta) = fs::symlink_metadata(&target) {
-        if meta.file_type().is_symlink() || is_link(&target, &meta) || !meta.is_dir() {
-            return Err(invalid_mirror_path(
-                "Target folder inside Drive mirror cannot be a symlink, junction, or file.",
-            ));
-        }
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && (meta.file_type().is_symlink() || is_link(&target, &meta) || !meta.is_dir())
+    {
+        return Err(invalid_mirror_path(
+            "Target folder inside Drive mirror cannot be a symlink, junction, or file.",
+        ));
     }
 
     match fs::rename(&canonical_old, &target) {
@@ -2526,12 +2528,13 @@ mod tests {
             hint_id: Option<&str>,
         ) -> io::Result<String> {
             let mut st = self.state.lock().unwrap();
-            if let Some(hint) = hint_id {
-                if let Some(entry) = st.entries.get(hint) {
-                    if !entry.item.trashed && entry.item.is_folder && entry.item.name == name {
-                        return Ok(hint.to_string());
-                    }
-                }
+            if let Some(hint) = hint_id
+                && let Some(entry) = st.entries.get(hint)
+                && !entry.item.trashed
+                && entry.item.is_folder
+                && entry.item.name == name
+            {
+                return Ok(hint.to_string());
             }
             if let Some(existing) = st.entries.values().find(|e| {
                 !e.item.trashed
@@ -2991,9 +2994,11 @@ mod tests {
         assert_eq!(fs::read(&target_outside).unwrap(), b"original");
     }
 
+    type DownloadHook<'a> = Box<dyn FnMut(&str) + Send + 'a>;
+
     struct RacingDriveApi<'a> {
         inner: &'a MockDriveApi,
-        on_download: Mutex<Option<Box<dyn FnMut(&str) + Send + 'a>>>,
+        on_download: Mutex<Option<DownloadHook<'a>>>,
     }
 
     impl<'a> RacingDriveApi<'a> {
@@ -3545,15 +3550,15 @@ mod tests {
             }
             if method == "POST" && target.starts_with("/upload/drive/v3/files") {
                 let text = String::from_utf8_lossy(body);
-                if let Some(start) = text.find("{\"") {
-                    if let Some(end) = text[start..].find("\r\n--") {
-                        let json: serde_json::Value =
-                            serde_json::from_str(&text[start..start + end]).unwrap();
-                        post_ids_ref
-                            .lock()
-                            .unwrap()
-                            .push(json["id"].as_str().unwrap().to_string());
-                    }
+                if let Some(start) = text.find("{\"")
+                    && let Some(end) = text[start..].find("\r\n--")
+                {
+                    let json: serde_json::Value =
+                        serde_json::from_str(&text[start..start + end]).unwrap();
+                    post_ids_ref
+                        .lock()
+                        .unwrap()
+                        .push(json["id"].as_str().unwrap().to_string());
                 }
                 let attempt = post_ref.fetch_add(1, Ordering::Relaxed);
                 if attempt == 0 {
