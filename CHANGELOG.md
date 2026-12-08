@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/WinThiha/gpui-notes/compare/v0.9.1...v0.10.0) (2026-12-08)
+
+
+### Features
+
+* add BYOK Google Drive sync and multi-mount storage ([#25](https://github.com/WinThiha/gpui-notes/issues/25)) ([19aa654](https://github.com/WinThiha/gpui-notes/commit/19aa65407d3054db154f9000c6416355c699e981))
+
 ## [0.9.1](https://github.com/WinThiha/gpui-notes/compare/v0.9.0...v0.9.1) (2026-12-06)
 
 
