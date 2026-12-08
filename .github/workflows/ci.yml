@@ -3,8 +3,7 @@ name: CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,29 +15,29 @@ concurrency:
 
 jobs:
   pr-guard:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release-please--')
     uses: WinThiha/workflows/.github/workflows/pr-guard.yml@v1
 
   changes:
-    if: github.event_name != 'pull_request' || github.event.action != 'edited'
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.action != 'edited' && !startsWith(github.head_ref, 'release-please--'))
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
     steps:
-      - uses: actions/checkout@v4
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - id: filter
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            FILES=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}")
-          elif [ "${{ github.event.before }}" = "0000000000000000000000000000000000000000" ]; then
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
             exit 0
-          else
-            FILES=$(git diff --name-only "${{ github.event.before }}..${{ github.sha }}")
           fi
+          FILES=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}")
           echo "Changed files:"
           echo "$FILES"
           if echo "$FILES" | grep -Eq '^(src/|assets/|tools/|packaging/|\.cargo/|Cargo\.toml$|Cargo\.lock$|build\.rs$|\.github/workflows/ci\.yml$)'; then
