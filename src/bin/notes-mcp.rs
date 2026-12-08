@@ -1,11 +1,17 @@
-use std::{env, fs, io, path::PathBuf, process::ExitCode};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use notes::{
     mcp::Server,
     mcp_install::{self, Client},
-    store::Store,
+    store::{Store, SyncMount},
 };
 use serde_json::{Value, json};
+
+const DEFAULT_DRIVE_FOLDER_NAME: &str = "gpui-notes";
 
 fn main() -> ExitCode {
     match run() {
@@ -177,19 +183,17 @@ fn run() -> io::Result<()> {
         env::var_os("NOTES_ROOT").filter(|root| !root.is_empty()).map(PathBuf::from)
     });
     let explicit_root = root.is_some();
-    let settings = load_settings();
+    let settings_dir = settings_dir();
+    let settings = load_settings(settings_dir.as_deref());
     let root = root
         .or_else(|| default_root(settings.as_ref()))
         .ok_or_else(|| io::Error::other("Set --root or NOTES_ROOT to a notes folder"))?;
-    let synced_folder = if explicit_root {
-        None
+    let mounts = if explicit_root {
+        Vec::new()
     } else {
-        settings.as_ref()
-            .and_then(|settings| settings["synced_folder"].as_str())
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
+        sync_mounts_from_settings(settings.as_ref(), settings_dir.as_deref())
     };
-    let store = Store::open_with_sync(root, synced_folder)?;
+    let store = Store::open_with_mounts(root, mounts)?;
     Server::new(store, read_only).serve(io::stdin().lock(), io::stdout().lock())
 }
 
@@ -217,12 +221,47 @@ fn server_command_and_args(
     Ok((command, args))
 }
 
-fn load_settings() -> Option<Value> {
+fn settings_dir() -> Option<PathBuf> {
     let base = env::var_os("APPDATA")
         .filter(|base| !base.is_empty())
         .or_else(|| env::var_os("LOCALAPPDATA").filter(|base| !base.is_empty()))?;
-    let path = PathBuf::from(base).join("Notes").join("settings.json");
+    Some(PathBuf::from(base).join("Notes"))
+}
+
+fn load_settings(settings_dir: Option<&Path>) -> Option<Value> {
+    let path = settings_dir?.join("settings.json");
     serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn sync_mounts_from_settings(
+    settings: Option<&Value>,
+    settings_dir: Option<&Path>,
+) -> Vec<SyncMount> {
+    let Some(settings) = settings else {
+        return Vec::new();
+    };
+    let mut mounts = Vec::new();
+    if let Some(mount) = settings["synced_folder"]
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .and_then(SyncMount::from_path)
+    {
+        mounts.push(mount);
+    }
+    let drive = &settings["google_drive"];
+    if drive["enabled"].as_bool() == Some(true) {
+        let folder_name = drive["folder_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
+            .unwrap_or(DEFAULT_DRIVE_FOLDER_NAME);
+        let mirror_dir = settings_dir.map(|dir| dir.join("drive-sync").join(folder_name));
+        if let Some(mirror_dir) = mirror_dir {
+            mounts.push(SyncMount::new(folder_name, mirror_dir));
+        }
+    }
+    mounts
 }
 
 fn default_root(settings: Option<&Value>) -> Option<PathBuf> {

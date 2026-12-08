@@ -10,12 +10,13 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 pub(crate) struct VaultWatcher {
     _watcher: RecommendedWatcher,
-    watching_synced: bool,
+    watching_mounts: HashSet<PathBuf>,
 }
 
 impl VaultWatcher {
-    pub(crate) fn watching_synced(&self) -> bool {
-        self.watching_synced
+    pub(crate) fn watching_mount(&self, path: &Path) -> bool {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.watching_mounts.contains(&canonical) || self.watching_mounts.contains(path)
     }
 }
 
@@ -60,10 +61,15 @@ impl VaultChanges {
 }
 
 impl VaultWatcher {
-    pub(crate) fn new(root: &Path, synced: Option<&Path>) -> notify::Result<(Self, Arc<VaultChanges>)> {
+    pub(crate) fn new(root: &Path, mounts: &[&Path]) -> notify::Result<(Self, Arc<VaultChanges>)> {
         let root = root.canonicalize()?;
-        let synced = synced.and_then(|path| path.canonicalize().ok());
-        let watch_roots: Vec<_> = std::iter::once(root.clone()).chain(synced.clone()).collect();
+        let mount_roots: Vec<PathBuf> = mounts
+            .iter()
+            .filter_map(|path| path.canonicalize().ok())
+            .collect();
+        let watch_roots: Vec<_> = std::iter::once(root.clone())
+            .chain(mount_roots.iter().cloned())
+            .collect();
         let mut directories = HashSet::new();
         for path in &watch_roots {
             collect_directories(path, &mut directories);
@@ -115,17 +121,18 @@ impl VaultWatcher {
             }
         })?;
         watcher.watch(&root, RecursiveMode::Recursive)?;
-        let watching_synced = match &synced {
-            Some(synced) => match watcher.watch(synced, RecursiveMode::Recursive) {
-                Ok(()) => true,
+        let mut watching_mounts = HashSet::new();
+        for mount in mount_roots {
+            match watcher.watch(&mount, RecursiveMode::Recursive) {
+                Ok(()) => {
+                    watching_mounts.insert(mount);
+                }
                 Err(_) => {
                     changes.signal();
-                    false
                 }
-            },
-            None => false,
-        };
-        Ok((Self { _watcher: watcher, watching_synced }, changes))
+            }
+        }
+        Ok((Self { _watcher: watcher, watching_mounts }, changes))
     }
 }
 

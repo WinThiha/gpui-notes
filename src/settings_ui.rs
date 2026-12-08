@@ -19,7 +19,7 @@ use crate::shortcuts::{
     reset_all_shortcuts, reset_shortcut, set_binding, validate_sequence,
 };
 use crate::updater::CURRENT_VERSION;
-use crate::{NotesApp, UpdateState, effective_tray};
+use crate::{DriveSyncStatus, NotesApp, UpdateState, effective_tray};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -255,6 +255,8 @@ impl NotesApp {
                     )
                     .children(subtitle.map(|sub| {
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(muted)
                             .child(format!("· {sub}"))
@@ -400,7 +402,7 @@ impl NotesApp {
         let synced_desc = self.settings.synced_folder.as_ref().map_or_else(
             || "Disconnected".to_string(),
             |path| {
-                let status = if self.synced_available { "" } else { " (unavailable)" };
+                let status = if self.synced_folder_available() { "" } else { " (unavailable)" };
                 format!("{}{status}", path.display())
             },
         );
@@ -422,6 +424,184 @@ impl NotesApp {
                 cx,
             ),
         ];
+
+        let drive_connecting = matches!(self.drive_sync_status, DriveSyncStatus::Connecting);
+        let drive_syncing = matches!(self.drive_sync_status, DriveSyncStatus::Syncing);
+        let drive_disconnecting = self.drive_disconnecting;
+        let (drive_conn_desc, drive_conn_ctrl): (String, AnyElement) =
+            if self.settings.google_drive.enabled || drive_disconnecting {
+                let email = self
+                    .settings
+                    .google_drive
+                    .account_email
+                    .as_deref()
+                    .unwrap_or("Google account");
+                let status_label = if drive_disconnecting {
+                    "Disconnecting…"
+                } else {
+                    match &self.drive_sync_status {
+                        DriveSyncStatus::Idle => {
+                            if self.drive_mount_available() {
+                                "Connected"
+                            } else {
+                                "Local mirror unavailable"
+                            }
+                        }
+                        DriveSyncStatus::Connecting => "Connecting…",
+                        DriveSyncStatus::Syncing => "Syncing…",
+                        DriveSyncStatus::Synced(summary) => summary.as_str(),
+                        DriveSyncStatus::Error(err) => err.as_str(),
+                    }
+                };
+                let desc = format!("Connected as {email} · {status_label}");
+                let ctrl = h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("drive-sync-now")
+                            .small()
+                            .outline()
+                            .disabled(
+                                drive_syncing || self.drive_disconnect_confirm || drive_disconnecting,
+                            )
+                            .label(if drive_syncing { "Syncing…" } else { "Sync now" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger_drive_sync(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("drive-disconnect")
+                            .small()
+                            .ghost()
+                            .disabled(self.drive_disconnect_confirm || drive_disconnecting)
+                            .label(if drive_disconnecting {
+                                "Disconnecting…"
+                            } else {
+                                "Disconnect"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request_disconnect_google_drive(cx)
+                            })),
+                    )
+                    .into_any_element();
+                (desc, ctrl)
+            } else {
+                let desc = match &self.drive_sync_status {
+                    DriveSyncStatus::Connecting => {
+                        "Connecting… Complete sign-in in your browser.".to_string()
+                    }
+                    DriveSyncStatus::Error(err) => format!("Not connected · {err}"),
+                    _ if self.drive_pending_client.is_some() => {
+                        "Not connected · credentials.json imported".to_string()
+                    }
+                    _ => "Not connected".to_string(),
+                };
+                let connect_btn = Button::new("drive-connect")
+                    .small()
+                    .disabled(drive_connecting)
+                    .label(if drive_connecting { "Connecting…" } else { "Connect" })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.connect_google_drive(window, cx)
+                    }));
+                let connect_btn = if self.drive_pending_client.is_some() {
+                    connect_btn.primary()
+                } else {
+                    connect_btn.outline()
+                };
+                let ctrl = h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("drive-import-creds")
+                            .small()
+                            .outline()
+                            .disabled(drive_connecting)
+                            .label("Import credentials.json…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.import_drive_credentials(window, cx)
+                            })),
+                    )
+                    .child(connect_btn)
+                    .into_any_element();
+                (desc, ctrl)
+            };
+
+        let drive_folder_row = if self.settings.google_drive.enabled || drive_disconnecting {
+            self.render_setting_row(
+                "Drive folder name",
+                format!(
+                    "{} (disconnect to change)",
+                    self.settings.google_drive.folder_name
+                ),
+                div().into_any_element(),
+                cx,
+            )
+        } else {
+            self.render_setting_row(
+                "Drive folder name",
+                "Top-level folder in Google Drive and sidebar mount name.",
+                div()
+                    .w(px(220.))
+                    .child(Input::new(&self.drive_folder_input).small())
+                    .into_any_element(),
+                cx,
+            )
+        };
+
+        let mut drive_rows = vec![
+            self.render_setting_row("Connection", drive_conn_desc, drive_conn_ctrl, cx),
+        ];
+        if self.drive_disconnect_confirm {
+            let theme = cx.theme();
+            drive_rows.push(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .bg(theme.sidebar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(if drive_disconnecting {
+                                "Disconnecting Google Drive…"
+                            } else {
+                                "Disconnect Google Drive? Your notes remain in Google Drive, and the local cache is preserved."
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("drive-disconnect-confirm")
+                                    .small()
+                                    .danger()
+                                    .disabled(drive_disconnecting)
+                                    .label("Disconnect")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_disconnect_google_drive(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("drive-disconnect-cancel")
+                                    .small()
+                                    .ghost()
+                                    .disabled(drive_disconnecting)
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_disconnect_google_drive(cx)
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        drive_rows.push(drive_folder_row);
 
         let (updates_desc, updates_ctrl): (String, AnyElement) = match &self.update_state {
             UpdateState::Idle => (
@@ -652,6 +832,13 @@ impl NotesApp {
         vec![
             self.render_card("Storage", None, storage_rows, cx)
                 .into_any_element(),
+            self.render_card(
+                "Google Drive (BYOK)",
+                Some("Optional · Bring your own Google Cloud Desktop OAuth credentials (drive.file scope — syncs app-created notes only)."),
+                drive_rows,
+                cx,
+            )
+            .into_any_element(),
             self.render_card("Behavior", None, behavior_rows, cx)
                 .into_any_element(),
             self.render_card("System Tray & Background", None, tray_rows, cx)
