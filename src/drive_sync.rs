@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use ureq::Agent;
@@ -15,6 +15,7 @@ use ureq::Agent;
 use crate::store::{hash_revision, is_link, lock_vault_writes};
 
 pub const STATE_FILE_NAME: &str = ".drive-sync-state.json";
+const SYNC_LOCK_FILE_NAME: &str = ".drive-sync.lock";
 
 const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3";
@@ -616,6 +617,8 @@ struct SyncState {
     folder_id: String,
     #[serde(default)]
     folder_name: Option<String>,
+    #[serde(default)]
+    account_email: Option<String>,
     start_page_token: Option<String>,
     #[serde(default)]
     files: BTreeMap<String, FileSyncState>,
@@ -640,6 +643,124 @@ impl FileSyncState {
             remote_modified_time: item.modified_time.clone(),
         }
     }
+}
+
+/// Stamps the owning Google account email and folder name into the mirror's sync state
+/// so a subsequent reconnect can safely determine whether to reuse the preserved mirror.
+pub fn record_mirror_account(
+    mirror_dir: &Path,
+    folder_name: &str,
+    account_email: Option<&str>,
+) -> io::Result<()> {
+    if !mirror_dir.exists() {
+        return Ok(());
+    }
+    let canonical_mirror = verify_mirror_dir(mirror_dir)?;
+    let _sync_lock = lock_drive_sync(&canonical_mirror)?;
+    let state_path = canonical_mirror.join(STATE_FILE_NAME);
+    verify_state_file_not_link(&state_path)?;
+    let mut state = load_sync_state(&state_path)?;
+    if state.folder_name.is_none() {
+        state.folder_name = Some(folder_name.to_string());
+    }
+    if let Some(email) = account_email {
+        state.account_email = Some(email.to_string());
+    }
+    save_sync_state(mirror_dir, &state)
+}
+
+/// Prepares `mirror_dir` for a Google Drive connection without deleting unsynced local notes.
+///
+/// - If `mirror_dir` does not exist, creates it and returns `Ok(None)`.
+/// - If `mirror_dir` belongs to the same `account_email` and `folder_name` (or contains no user files),
+///   reuses it in place and returns `Ok(None)`.
+/// - Otherwise, moves the existing mirror to a recoverable sibling backup directory, creates a fresh
+///   `mirror_dir`, and returns `Ok(Some(backup_path))`.
+pub fn prepare_mirror_for_connect(
+    mirror_dir: &Path,
+    folder_name: &str,
+    account_email: Option<&str>,
+) -> io::Result<Option<PathBuf>> {
+    let mut backup_path = None;
+    if mirror_dir.exists() {
+        let canonical_mirror = verify_mirror_dir(mirror_dir)?;
+        let _sync_lock = lock_drive_sync(&canonical_mirror)?;
+        let has_user_entries = fs::read_dir(&canonical_mirror)?.any(|entry| {
+            entry.ok().is_some_and(|e| {
+                let name = e.file_name();
+                name != OsStr::new(STATE_FILE_NAME)
+                    && name != OsStr::new(SYNC_LOCK_FILE_NAME)
+                    && name != OsStr::new(".notes-write.lock")
+            })
+        });
+        let state_path = canonical_mirror.join(STATE_FILE_NAME);
+        let state_matches = match verify_state_file_not_link(&state_path)
+            .and_then(|()| load_sync_state(&state_path))
+        {
+            Ok(state) => {
+                state.folder_name.as_deref() == Some(folder_name)
+                    && account_email.is_some()
+                    && state.account_email.as_deref() == account_email
+            }
+            Err(_) => false,
+        };
+
+        if !has_user_entries {
+            if !state_matches && state_path.exists() {
+                let _ = fs::remove_file(&state_path);
+            }
+            drop(_sync_lock);
+            record_mirror_account(mirror_dir, folder_name, account_email)?;
+            return Ok(None);
+        }
+
+        if state_matches {
+            return Ok(None);
+        }
+
+        // Release the lock file handle before renaming the mirror directory on Windows.
+        drop(_sync_lock);
+        let target_backup = next_backup_mirror_path(mirror_dir)?;
+        fs::rename(mirror_dir, &target_backup)?;
+        backup_path = Some(target_backup);
+    }
+
+    ensure_mirror_dir(mirror_dir)?;
+    record_mirror_account(mirror_dir, folder_name, account_email)?;
+    Ok(backup_path)
+}
+
+fn next_backup_mirror_path(mirror_dir: &Path) -> io::Result<PathBuf> {
+    let parent = mirror_dir.parent().ok_or_else(|| {
+        invalid_mirror_path(format!(
+            "Drive mirror has no parent directory: {}",
+            mirror_dir.display()
+        ))
+    })?;
+    let base_name = mirror_dir
+        .file_name()
+        .and_then(OsStr::to_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("drive-mirror");
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    for idx in 0..1000u32 {
+        let candidate_name = if idx == 0 {
+            format!("{base_name}-backup-{ts}")
+        } else {
+            format!("{base_name}-backup-{ts}-{idx}")
+        };
+        let candidate = parent.join(candidate_name);
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("Could not allocate backup directory for {}", mirror_dir.display()),
+    ))
 }
 
 struct LocalFile {
@@ -676,6 +797,7 @@ pub fn sync_once_with_options(
 ) -> io::Result<DriveSyncReport> {
     check_cancelled(cancel)?;
     let canonical_mirror = ensure_mirror_dir(mirror_dir)?;
+    let _sync_lock = lock_drive_sync(&canonical_mirror)?;
     let state_path = canonical_mirror.join(STATE_FILE_NAME);
     verify_state_file_not_link(&state_path)?;
     let mut state = load_sync_state(&state_path)?;
@@ -703,11 +825,20 @@ pub fn sync_once_with_options(
         state = SyncState {
             folder_id: folder_id.clone(),
             folder_name: Some(folder_name.to_string()),
+            account_email: state.account_email.clone(),
             ..Default::default()
         };
     } else {
         state.folder_name = Some(folder_name.to_string());
     }
+
+    let tracked_staging_dirs: BTreeSet<String> = state
+        .folders
+        .keys()
+        .filter_map(|rel| rel.split('/').next())
+        .filter(|seg| seg.starts_with(".drive-sync-move-"))
+        .map(str::to_string)
+        .collect();
 
     let mut local_dirs = BTreeSet::new();
     let mut local_files = BTreeMap::new();
@@ -715,6 +846,7 @@ pub fn sync_once_with_options(
         mirror_dir,
         &canonical_mirror,
         "",
+        &tracked_staging_dirs,
         &mut local_dirs,
         &mut local_files,
         cancel,
@@ -741,7 +873,7 @@ pub fn sync_once_with_options(
 
         check_cancelled(cancel)?;
         if !remote_folders.is_empty() {
-            let _lock = acquire_write_lock(vault_lock_root)?;
+            let _lock = acquire_write_lock(mirror_dir, vault_lock_root)?;
             for rel_dir in remote_folders.keys() {
                 check_cancelled(cancel)?;
                 ensure_confined_dir(mirror_dir, rel_dir)?;
@@ -842,7 +974,7 @@ pub fn sync_once_with_options(
     let (changes, next_token) = api.list_changes(&current_token)?;
     check_cancelled(cancel)?;
 
-    let (folder_id_to_path, newly_added_dirs, mut trashed_folder_paths) =
+    let (mut folder_id_to_path, newly_added_pairs, mut trashed_folder_paths) =
         apply_remote_folder_changes(
             mirror_dir,
             vault_lock_root,
@@ -853,6 +985,44 @@ pub fn sync_once_with_options(
             &changes,
             cancel,
         )?;
+
+    let mut newly_added_dirs: Vec<String> = newly_added_pairs
+        .iter()
+        .map(|(_, rel)| rel.clone())
+        .collect();
+    let newly_added_dir_set: BTreeSet<String> = newly_added_dirs.iter().cloned().collect();
+
+    let mut imported_folders: BTreeMap<String, String> = BTreeMap::new();
+    let mut imported_files: BTreeMap<String, RemoteItem> = BTreeMap::new();
+    for (new_folder_id, rel_dir) in &newly_added_pairs {
+        let parent_also_new = rel_dir
+            .rsplit_once('/')
+            .is_some_and(|(parent, _)| newly_added_dir_set.contains(parent));
+        if parent_also_new {
+            continue;
+        }
+        collect_remote_tree(
+            api,
+            new_folder_id,
+            rel_dir,
+            &mut imported_folders,
+            &mut imported_files,
+            cancel,
+        )?;
+    }
+    if !imported_folders.is_empty() {
+        check_cancelled(cancel)?;
+        let _lock = acquire_write_lock(mirror_dir, vault_lock_root)?;
+        for (sub_rel, sub_id) in imported_folders {
+            check_cancelled(cancel)?;
+            ensure_confined_dir(mirror_dir, &sub_rel)?;
+            state.folders.insert(sub_rel.clone(), sub_id.clone());
+            folder_id_to_path.insert(sub_id, sub_rel.clone());
+            if !newly_added_dirs.contains(&sub_rel) {
+                newly_added_dirs.push(sub_rel);
+            }
+        }
+    }
 
     let mut tracked_id_to_path: HashMap<String, String> = state
         .files
@@ -868,6 +1038,17 @@ pub fn sync_once_with_options(
                 remote_events.insert(path.clone(), RemoteFileEvent::Trashed);
             }
         }
+    }
+
+    for (rel_path, item) in imported_files {
+        let target_rel = resolve_remote_event_path(
+            &rel_path,
+            &item.id,
+            tracked_id_to_path.get(&item.id).map(String::as_str),
+            &state.files,
+            &remote_events,
+        );
+        remote_events.insert(target_rel, RemoteFileEvent::Updated(item));
     }
 
     for item in changes {
@@ -894,14 +1075,22 @@ pub fn sync_once_with_options(
                     }
                     continue;
                 }
-                let new_rel = join_rel_path(parent_dir, &item.name);
-                if let Some(old_path) = tracked_id_to_path.get(&item.id).cloned()
+                let raw_rel = join_rel_path(parent_dir, &item.name);
+                let old_path_opt = tracked_id_to_path.get(&item.id).cloned();
+                let new_rel = resolve_remote_event_path(
+                    &raw_rel,
+                    &item.id,
+                    old_path_opt.as_deref(),
+                    &state.files,
+                    &remote_events,
+                );
+                if let Some(old_path) = old_path_opt
                     && old_path != new_rel
                 {
                     check_cancelled(cancel)?;
                     // Remote file was renamed or moved within the synced subtree.
                     if let Some(old_entry) = state.files.get(&old_path).cloned() {
-                        let _lock = acquire_write_lock(vault_lock_root)?;
+                        let _lock = acquire_write_lock(mirror_dir, vault_lock_root)?;
                         if let Some(cur) = read_local_file_confined(mirror_dir, &old_path)? {
                             if cur.sha256 == old_entry.local_sha256 {
                                 confined_remove_file(mirror_dir, &old_path)?;
@@ -944,7 +1133,7 @@ pub fn sync_once_with_options(
         match (prev, local, remote_event) {
             // Previously synced file: deleted locally, unchanged on remote -> trash remote.
             (Some(entry), None, None) => {
-                if is_confirmed_local_deletion(mirror_dir, &rel_path) {
+                if is_confirmed_local_deletion(mirror_dir, &canonical_mirror, &rel_path)? {
                     api.trash_file(&entry.remote_id)?;
                     state.files.remove(&rel_path);
                     report.deleted_remote += 1;
@@ -957,7 +1146,7 @@ pub fn sync_once_with_options(
             // Deleted locally, remote update event -> check whether it is our own upload echo.
             (Some(entry), None, Some(RemoteFileEvent::Updated(item))) => {
                 if !remote_metadata_changed(item, &entry) {
-                    if is_confirmed_local_deletion(mirror_dir, &rel_path) {
+                    if is_confirmed_local_deletion(mirror_dir, &canonical_mirror, &rel_path)? {
                         api.trash_file(&entry.remote_id)?;
                         state.files.remove(&rel_path);
                         report.deleted_remote += 1;
@@ -985,7 +1174,7 @@ pub fn sync_once_with_options(
             // Previously synced file: trashed remotely.
             (Some(entry), Some(_local_file), Some(RemoteFileEvent::Trashed)) => {
                 let to_push = {
-                    let _lock = acquire_write_lock(vault_lock_root)?;
+                    let _lock = acquire_write_lock(mirror_dir, vault_lock_root)?;
                     match read_local_file_confined(mirror_dir, &rel_path)? {
                         None => {
                             state.files.remove(&rel_path);
@@ -1199,24 +1388,23 @@ pub fn sync_once_with_options(
     if !trashed_folder_paths.is_empty() {
         trashed_folder_paths.sort_by_key(|p| std::cmp::Reverse(p.len()));
         check_cancelled(cancel)?;
-        let _lock = acquire_write_lock(vault_lock_root)?;
+        let _lock = acquire_write_lock(mirror_dir, vault_lock_root)?;
         for rel_dir in trashed_folder_paths {
             let _ = confined_remove_dir(mirror_dir, &rel_dir);
         }
     }
 
     // Trash remote folders that were deleted locally (and have no remaining tracked files).
-    let removed_local_dirs: Vec<String> = state
-        .folders
-        .keys()
-        .filter(|rel_dir| {
-            !local_dirs.contains(*rel_dir)
-                && !newly_added_dirs.contains(*rel_dir)
-                && !has_tracked_descendant(&state.files, rel_dir)
-                && is_confirmed_local_deletion(mirror_dir, rel_dir)
-        })
-        .cloned()
-        .collect();
+    let mut removed_local_dirs = Vec::new();
+    for rel_dir in state.folders.keys() {
+        if !local_dirs.contains(rel_dir)
+            && !newly_added_dirs.contains(rel_dir)
+            && !has_tracked_descendant(&state.files, rel_dir)
+            && is_confirmed_local_deletion(mirror_dir, &canonical_mirror, rel_dir)?
+        {
+            removed_local_dirs.push(rel_dir.clone());
+        }
+    }
     let mut removed_sorted = removed_local_dirs;
     removed_sorted.sort_by_key(|p| std::cmp::Reverse(p.len()));
     for rel_dir in removed_sorted {
@@ -1232,7 +1420,7 @@ pub fn sync_once_with_options(
     Ok(report)
 }
 
-type RemoteFolderChanges = (HashMap<String, String>, Vec<String>, Vec<String>);
+type RemoteFolderChanges = (HashMap<String, String>, Vec<(String, String)>, Vec<String>);
 
 #[allow(clippy::too_many_arguments)]
 fn apply_remote_folder_changes(
@@ -1309,7 +1497,6 @@ fn apply_remote_folder_changes(
         .collect();
     moved_ids.sort_by_key(|id| new_id_to_rel[id].split('/').count());
 
-    let mut any_folder_moved = false;
     let mut staging_seq = 0usize;
     for id in moved_ids {
         check_cancelled(cancel)?;
@@ -1338,8 +1525,10 @@ fn apply_remote_folder_changes(
                     Err(e) => return Err(e),
                 }
             };
-            let _lock = acquire_write_lock(vault_lock_root)?;
-            confined_move_dir_allow_staging(mirror_dir, &target_rel, &staging_name)?;
+            {
+                let _lock = acquire_write_lock(mirror_dir, vault_lock_root)?;
+                confined_move_dir_allow_staging(mirror_dir, &target_rel, &staging_name)?;
+            }
             rewrite_moved_folder_keys(
                 &target_rel,
                 &staging_name,
@@ -1349,10 +1538,14 @@ fn apply_remote_folder_changes(
                 &mut current_id_to_rel,
             );
             current_id_to_rel.insert(occupant_id, staging_name);
+            // Checkpoint immediately so an interrupted swap can resume from the staged path.
+            save_sync_state(mirror_dir, state)?;
         }
 
-        let _lock = acquire_write_lock(vault_lock_root)?;
-        confined_move_dir_allow_staging(mirror_dir, &cur_rel, &target_rel)?;
+        {
+            let _lock = acquire_write_lock(mirror_dir, vault_lock_root)?;
+            confined_move_dir_allow_staging(mirror_dir, &cur_rel, &target_rel)?;
+        }
         rewrite_moved_folder_keys(
             &cur_rel,
             &target_rel,
@@ -1362,12 +1555,7 @@ fn apply_remote_folder_changes(
             &mut current_id_to_rel,
         );
         current_id_to_rel.insert(id, target_rel);
-        any_folder_moved = true;
-    }
-
-    if any_folder_moved {
-        // Persist moved folder & file keys immediately while keeping the prior
-        // `start_page_token` until the full sync finishes, so retries do not replay swaps.
+        // Checkpoint after each move while keeping the prior `start_page_token` until sync finishes.
         save_sync_state(mirror_dir, state)?;
     }
 
@@ -1378,15 +1566,15 @@ fn apply_remote_folder_changes(
         .collect();
     newly_added_pairs.sort_by_key(|(_, rel)| rel.split('/').count());
 
-    let mut newly_added_dirs = Vec::new();
+    let mut newly_added_out = Vec::new();
     if !newly_added_pairs.is_empty() {
         check_cancelled(cancel)?;
-        let _lock = acquire_write_lock(vault_lock_root)?;
+        let _lock = acquire_write_lock(mirror_dir, vault_lock_root)?;
         for (id, rel_dir) in newly_added_pairs {
             check_cancelled(cancel)?;
             ensure_confined_dir(mirror_dir, &rel_dir)?;
-            state.folders.insert(rel_dir.clone(), id);
-            newly_added_dirs.push(rel_dir);
+            state.folders.insert(rel_dir.clone(), id.clone());
+            newly_added_out.push((id, rel_dir));
         }
     }
 
@@ -1403,7 +1591,7 @@ fn apply_remote_folder_changes(
         }
     }
 
-    Ok((new_id_to_rel, newly_added_dirs, trashed_folder_paths))
+    Ok((new_id_to_rel, newly_added_out, trashed_folder_paths))
 }
 
 fn rewrite_moved_folder_keys(
@@ -1471,7 +1659,7 @@ fn apply_remote_pull_or_conflict(
     remote_sha: &str,
 ) -> io::Result<()> {
     let conflict_to_upload: Option<(String, LocalFile)> = {
-        let _lock = acquire_write_lock(vault_lock_root)?;
+        let _lock = acquire_write_lock(mirror_dir, vault_lock_root)?;
         let current = read_local_file_confined(mirror_dir, rel_path)?;
         match current {
             Some(cur) if cur.sha256 == remote_sha => {
@@ -1569,7 +1757,14 @@ fn next_conflict_path(
         let truncated_stem = truncate_utf8(stem, max_stem_bytes);
         let candidate_name = format!("{truncated_stem}{suffix}{ext_part}");
         let candidate_rel = join_rel_path(dir, &candidate_name);
-        if local_files.contains_key(&candidate_rel) || state_files.contains_key(&candidate_rel) {
+        let candidate_key = rel_path_equiv_key(&candidate_rel);
+        if local_files
+            .keys()
+            .any(|k| rel_path_equiv_key(k) == candidate_key)
+            || state_files
+                .keys()
+                .any(|k| rel_path_equiv_key(k) == candidate_key)
+        {
             continue;
         }
         match fs::symlink_metadata(mirror_dir.join(&candidate_rel)) {
@@ -1594,6 +1789,93 @@ fn remote_metadata_changed(item: &RemoteItem, entry: &FileSyncState) -> bool {
     }
 }
 
+fn disambiguate_remote_rel_path<F>(rel_path: &str, remote_id: &str, mut is_taken: F) -> String
+where
+    F: FnMut(&str) -> bool,
+{
+    let (parent, file_name) = match rel_path.rsplit_once('/') {
+        Some((p, n)) => (p, n),
+        None => ("", rel_path),
+    };
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (file_name, String::new()),
+    };
+    let clean_id: String = remote_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(8)
+        .collect();
+    let short_id = if clean_id.is_empty() {
+        "dup".to_string()
+    } else {
+        clean_id
+    };
+
+    for attempt in 1..=MAX_CONFLICT_ATTEMPTS {
+        let suffix = if attempt == 1 {
+            format!(" ({short_id})")
+        } else {
+            format!(" ({short_id} {attempt})")
+        };
+        let max_stem = MAX_CONFLICT_FILENAME_BYTES.saturating_sub(suffix.len() + ext.len());
+        let mut trunc_end = stem.len().min(max_stem);
+        while trunc_end > 0 && !stem.is_char_boundary(trunc_end) {
+            trunc_end -= 1;
+        }
+        let truncated_stem = stem[..trunc_end].trim_end_matches([' ', '.']);
+        let safe_stem = if truncated_stem.is_empty() {
+            "note"
+        } else {
+            truncated_stem
+        };
+        let candidate_name = format!("{safe_stem}{suffix}{ext}");
+        let candidate_rel = join_rel_path(parent, &candidate_name);
+        if !is_taken(&candidate_rel) {
+            return candidate_rel;
+        }
+    }
+    join_rel_path(parent, &format!("note ({short_id}){ext}"))
+}
+
+fn rel_path_equiv_key(rel_path: &str) -> String {
+    rel_path.to_uppercase()
+}
+
+fn resolve_remote_event_path(
+    raw_rel: &str,
+    remote_id: &str,
+    existing_path: Option<&str>,
+    tracked_files: &BTreeMap<String, FileSyncState>,
+    remote_events: &BTreeMap<String, RemoteFileEvent>,
+) -> String {
+    let is_taken_by_other = |candidate: &str| {
+        let candidate_key = rel_path_equiv_key(candidate);
+        tracked_files.iter().any(|(path, entry)| {
+            entry.remote_id != remote_id && rel_path_equiv_key(path) == candidate_key
+        }) || remote_events.iter().any(|(path, ev)| {
+            matches!(ev, RemoteFileEvent::Updated(other) if other.id != remote_id)
+                && rel_path_equiv_key(path) == candidate_key
+        })
+    };
+
+    if !is_taken_by_other(raw_rel) {
+        return raw_rel.to_string();
+    }
+
+    if let Some(old_path) = existing_path {
+        let old_parent = old_path.rsplit_once('/').map_or("", |(p, _)| p);
+        let new_parent = raw_rel.rsplit_once('/').map_or("", |(p, _)| p);
+        if rel_path_equiv_key(old_parent) == rel_path_equiv_key(new_parent)
+            && !is_taken_by_other(old_path)
+        {
+            return old_path.to_string();
+        }
+    }
+
+    disambiguate_remote_rel_path(raw_rel, remote_id, is_taken_by_other)
+}
+
 fn collect_remote_tree(
     api: &dyn DriveApi,
     folder_id: &str,
@@ -1603,7 +1885,14 @@ fn collect_remote_tree(
     cancel: Option<&AtomicBool>,
 ) -> io::Result<()> {
     check_cancelled(cancel)?;
-    let children = api.list_children(folder_id)?;
+    let mut children = api.list_children(folder_id)?;
+    children.sort_by(|a, b| {
+        a.modified_time
+            .as_deref()
+            .unwrap_or("")
+            .cmp(b.modified_time.as_deref().unwrap_or(""))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     for item in children {
         check_cancelled(cancel)?;
         if item.trashed || item.name.starts_with('.') || !is_safe_segment(&item.name) {
@@ -1615,7 +1904,18 @@ fn collect_remote_tree(
             folders.insert(rel.clone(), child_id.clone());
             collect_remote_tree(api, &child_id, &rel, folders, files, cancel)?;
         } else if is_valid_note_name(&item.name) {
-            files.insert(rel, item);
+            let is_taken_by_other = |candidate: &str| {
+                let candidate_key = rel_path_equiv_key(candidate);
+                files.iter().any(|(existing, other)| {
+                    other.id != item.id && rel_path_equiv_key(existing) == candidate_key
+                })
+            };
+            let target_rel = if is_taken_by_other(&rel) {
+                disambiguate_remote_rel_path(&rel, &item.id, is_taken_by_other)
+            } else {
+                rel
+            };
+            files.insert(target_rel, item);
         }
     }
     Ok(())
@@ -1625,34 +1925,49 @@ fn scan_local_mirror(
     root: &Path,
     canonical_root: &Path,
     prefix: &str,
+    tracked_staging_dirs: &BTreeSet<String>,
     dirs: &mut BTreeSet<String>,
     files: &mut BTreeMap<String, LocalFile>,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<()> {
     check_cancelled(cancel)?;
-    let current = if prefix.is_empty() {
+    let is_root = prefix.is_empty();
+    let current = if is_root {
         root.to_path_buf()
     } else {
         root.join(prefix)
     };
     let current_meta = match fs::symlink_metadata(&current) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound && !is_root => return Ok(()),
         Err(err) => return Err(err),
     };
     if current_meta.file_type().is_symlink()
         || is_link(&current, &current_meta)
         || !current_meta.is_dir()
     {
+        if is_root {
+            return Err(invalid_mirror_path(format!(
+                "Google Drive mirror root is no longer a valid directory: {}",
+                root.display()
+            )));
+        }
         return Ok(());
     }
     let canonical_current = current.canonicalize()?;
-    if !canonical_current.starts_with(canonical_root) {
+    if is_root {
+        if canonical_current != canonical_root {
+            return Err(invalid_mirror_path(format!(
+                "Google Drive mirror root changed during sync: {}",
+                root.display()
+            )));
+        }
+    } else if !canonical_current.starts_with(canonical_root) {
         return Ok(());
     }
     let entries = match fs::read_dir(&canonical_current) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound && !is_root => return Ok(()),
         Err(err) => return Err(err),
     };
 
@@ -1663,7 +1978,9 @@ fn scan_local_mirror(
         let Some(name) = name_os.to_str() else {
             continue;
         };
-        if name.starts_with('.') || !is_safe_segment(name) {
+        let is_tracked_staging =
+            is_root && name.starts_with(".drive-sync-move-") && tracked_staging_dirs.contains(name);
+        if !is_tracked_staging && (name.starts_with('.') || !is_safe_segment(name)) {
             continue;
         }
 
@@ -1676,7 +1993,15 @@ fn scan_local_mirror(
         let rel = join_rel_path(prefix, name);
         if meta.is_dir() {
             dirs.insert(rel.clone());
-            scan_local_mirror(root, canonical_root, &rel, dirs, files, cancel)?;
+            scan_local_mirror(
+                root,
+                canonical_root,
+                &rel,
+                tracked_staging_dirs,
+                dirs,
+                files,
+                cancel,
+            )?;
         } else if meta.is_file() && is_valid_note_name(name) {
             let bytes = fs::read(&path)?;
             let sha256 = hash_revision(&bytes);
@@ -1758,8 +2083,46 @@ fn check_cancelled(cancel: Option<&AtomicBool>) -> io::Result<()> {
     Ok(())
 }
 
-fn acquire_write_lock(vault_lock_root: Option<&Path>) -> io::Result<Option<fs::File>> {
-    vault_lock_root.map(lock_vault_writes).transpose()
+fn lock_drive_sync(canonical_mirror: &Path) -> io::Result<fs::File> {
+    let lock_path = canonical_mirror.join(SYNC_LOCK_FILE_NAME);
+    if fs::symlink_metadata(&lock_path)
+        .is_ok_and(|meta| !meta.is_file() || is_link(&lock_path, &meta))
+    {
+        return Err(invalid_mirror_path(format!(
+            "Invalid Drive sync lock at {}",
+            lock_path.display()
+        )));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000).share_mode(0x3);
+    }
+    let file = options.open(&lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn acquire_write_lock(
+    mirror_dir: &Path,
+    vault_lock_root: Option<&Path>,
+) -> io::Result<(fs::File, Option<fs::File>)> {
+    let canonical_mirror = verify_mirror_dir(mirror_dir)?;
+    let Some(vault_root) = vault_lock_root else {
+        return Ok((lock_vault_writes(&canonical_mirror)?, None));
+    };
+    let canonical_vault = vault_root.canonicalize()?;
+    if canonical_vault == canonical_mirror {
+        return Ok((lock_vault_writes(&canonical_mirror)?, None));
+    }
+    let (lo, hi) = if canonical_mirror <= canonical_vault {
+        (canonical_mirror, canonical_vault)
+    } else {
+        (canonical_vault, canonical_mirror)
+    };
+    Ok((lock_vault_writes(&lo)?, Some(lock_vault_writes(&hi)?)))
 }
 
 fn invalid_mirror_path(msg: impl Into<String>) -> io::Error {
@@ -2219,11 +2582,22 @@ fn is_valid_note_name(name: &str) -> bool {
     )
 }
 
-fn is_confirmed_local_deletion(mirror_dir: &Path, rel_path: &str) -> bool {
-    matches!(
+fn is_confirmed_local_deletion(
+    mirror_dir: &Path,
+    canonical_mirror: &Path,
+    rel_path: &str,
+) -> io::Result<bool> {
+    let current_canonical = verify_mirror_dir(mirror_dir)?;
+    if current_canonical != canonical_mirror {
+        return Err(invalid_mirror_path(format!(
+            "Google Drive mirror root changed during sync: {}",
+            mirror_dir.display()
+        )));
+    }
+    Ok(matches!(
         fs::symlink_metadata(mirror_dir.join(rel_path)),
         Err(err) if err.kind() == io::ErrorKind::NotFound
-    )
+    ))
 }
 
 fn is_safe_segment(name: &str) -> bool {

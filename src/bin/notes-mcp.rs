@@ -256,11 +256,7 @@ fn sync_mounts_from_settings(
             .map(str::trim)
             .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
             .unwrap_or(DEFAULT_DRIVE_FOLDER_NAME);
-        let mirror_dir = drive["mirror_dir"]
-            .as_str()
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| settings_dir.map(|dir| dir.join("drive-sync").join(folder_name)));
+        let mirror_dir = settings_dir.map(|dir| dir.join("drive-sync").join(folder_name));
         if let Some(mirror_dir) = mirror_dir {
             mounts.push(SyncMount::new(folder_name, mirror_dir));
         }

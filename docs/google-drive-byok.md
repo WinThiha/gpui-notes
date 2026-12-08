@@ -30,9 +30,7 @@
 
 1. Open `gpui-notes` and press **Ctrl+,** (or click **Settings** in the sidebar), then open **Storage → Google Drive (BYOK)**.
 2. Click **Import `credentials.json`** and select the file you downloaded.
-3. Optionally customize:
-   - **Drive folder name** (defaults to `gpui-notes`).
-   - **Local mirror folder** (optional advanced setting; defaults to `%APPDATA%\Notes\drive-sync\<folder_name>`).
-4. Click **Connect Google Drive**, complete the sign-in in your browser (accept the personal unverified-app prompt if shown), and grant access.
+3. Optionally customize the **Drive folder name** (defaults to `gpui-notes`).
+4. Click **Connect**, complete the sign-in in your browser (accept the personal unverified-app prompt if shown), and grant access.
 
 Your credentials and OAuth tokens are encrypted locally in `%APPDATA%\Notes\drive-credentials.dat`, and your synced Drive notes appear as a mounted folder alongside your local notes—including in `notes-mcp` when launched without `--root`.

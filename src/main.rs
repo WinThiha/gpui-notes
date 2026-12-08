@@ -740,105 +740,6 @@ impl NotesApp {
         .detach();
     }
 
-    pub(crate) fn choose_drive_mirror_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose Google Drive local mirror folder".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else { return };
-            let Some(dir) = paths.into_iter().next() else { return };
-            this.update_in(cx, |this, window, cx| {
-                this.set_drive_mirror_dir(Some(dir), window, cx);
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    pub(crate) fn reset_drive_mirror_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_drive_mirror_dir(None, window, cx);
-    }
-
-    fn set_drive_mirror_dir(
-        &mut self,
-        dir: Option<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.drive_disconnecting
-            || self.drive_sync_in_flight
-            || matches!(self.drive_sync_status, DriveSyncStatus::Connecting)
-        {
-            self.set_status("Wait for Google Drive sync to finish before changing the mirror folder.", cx);
-            return;
-        }
-        if self.settings.google_drive.mirror_dir == dir {
-            return;
-        }
-        let folder_name = self.settings.google_drive.folder_name.clone();
-        let target_mirror = match &dir {
-            Some(path) => path.clone(),
-            None => match settings::default_drive_mirror_dir(&folder_name) {
-                Some(path) => path,
-                None => {
-                    self.set_status("Could not determine default Google Drive mirror folder.", cx);
-                    return;
-                }
-            },
-        };
-        if let Err(err) = validate_drive_mount_candidate(
-            &self.store.root,
-            self.settings.synced_folder.as_ref(),
-            &folder_name,
-            &target_mirror,
-            dir.is_none(),
-        ) {
-            self.fail("Could not update Google Drive mirror folder", err, cx);
-            return;
-        }
-
-        if self.settings.google_drive.enabled {
-            if !self.flush_save(cx) {
-                return;
-            }
-            if let Err(err) = std::fs::create_dir_all(&target_mirror) {
-                self.fail("Could not create Google Drive mirror folder", err, cx);
-                return;
-            }
-            let other_mounts: Vec<SyncMount> = self
-                .settings
-                .synced_folder
-                .clone()
-                .and_then(SyncMount::from_path)
-                .into_iter()
-                .collect();
-            let candidate = SyncMount::new(&folder_name, target_mirror);
-            if let Err(err) = Store::validate_mount(&self.store.root, &other_mounts, &candidate) {
-                self.fail("Could not update Google Drive mirror folder", err, cx);
-                return;
-            }
-            self.settings.google_drive.mirror_dir = dir;
-            self.save_settings(cx);
-            self.store.mounts = configured_mounts(&self.settings);
-            self.store.sync_from_disk();
-            self.available_mounts = Self::compute_available_mounts(&self.store);
-            self.reconcile_current_note(window, cx, true);
-            self.reload_task = None;
-            self.reload_pending = false;
-            self.vault_watcher = None;
-            self.start_vault_watcher(window, cx);
-            self.refresh_after_sync(cx);
-            self.trigger_drive_sync(window, cx);
-        } else {
-            self.settings.google_drive.mirror_dir = dir;
-            self.save_settings(cx);
-            cx.notify();
-        }
-    }
-
     fn sync_drive_folder_name_from_input(
         &mut self,
         window: &mut Window,
@@ -871,7 +772,7 @@ impl NotesApp {
         if self.drive_disconnecting || matches!(self.drive_sync_status, DriveSyncStatus::Connecting) {
             return;
         }
-        let folder_name_changed = self.sync_drive_folder_name_from_input(window, cx);
+        self.sync_drive_folder_name_from_input(window, cx);
         let Some(creds_path) = settings::drive_credentials_path() else {
             let msg = "Could not determine config directory for Drive credentials.".to_string();
             self.drive_sync_status = DriveSyncStatus::Error(msg.clone());
@@ -941,19 +842,48 @@ impl NotesApp {
                         this.set_status(msg, cx);
                         return;
                     }
-                    if let Err(err) = std::fs::create_dir_all(&mirror_dir) {
-                        let msg = format!("Could not create Drive mirror folder: {err}");
+                    let backup_path = if !paths_overlap(&mirror_dir, &this.store.root)
+                        && this
+                            .settings
+                            .synced_folder
+                            .as_deref()
+                            .is_none_or(|synced| !paths_overlap(&mirror_dir, synced))
+                    {
+                        match notes::drive_sync::prepare_mirror_for_connect(
+                            &mirror_dir,
+                            &folder_name,
+                            result.email.as_deref(),
+                        ) {
+                            Ok(backup) => backup,
+                            Err(err) => {
+                                let msg = format!("Could not prepare Drive cache folder: {err}");
+                                this.drive_sync_status = DriveSyncStatus::Error(msg.clone());
+                                this.set_status(msg, cx);
+                                return;
+                            }
+                        }
+                    } else if let Err(err) = std::fs::create_dir_all(&mirror_dir) {
+                        let msg = format!("Could not create Drive cache folder: {err}");
                         this.drive_sync_status = DriveSyncStatus::Error(msg.clone());
                         this.set_status(msg, cx);
                         return;
+                    } else {
+                        None
+                    };
+                    if let Some(backup) = backup_path {
+                        this.set_status(
+                            format!(
+                                "Previous Google Drive cache preserved at {}",
+                                backup.display()
+                            ),
+                            cx,
+                        );
                     }
                     this.drive_pending_client = None;
                     this.drive_disconnect_confirm = false;
                     this.settings.google_drive.enabled = true;
                     this.settings.google_drive.account_email = result.email;
-                    if folder_name_changed || this.settings.google_drive.folder_name != folder_name {
-                        this.settings.google_drive.folder_id = None;
-                    }
+                    this.settings.google_drive.folder_id = None;
                     this.save_settings(cx);
                     this.store.mounts = configured_mounts(&this.settings);
                     this.store.sync_from_disk();
@@ -1076,7 +1006,7 @@ impl NotesApp {
                         &mirror_dir,
                         &folder_name,
                         folder_id.as_deref(),
-                        Some(&vault_root),
+                        None,
                         Some(worker_cancel.as_ref()),
                     )
                 })
@@ -1155,14 +1085,11 @@ impl NotesApp {
                 background.timer(interval).await;
                 let keep_going = cx
                     .update(|window, cx| {
-                        let active = window.is_window_active();
                         this.update(cx, |this, cx| {
                             if !this.settings.google_drive.enabled {
                                 return false;
                             }
-                            if active {
-                                this.trigger_drive_sync(window, cx);
-                            }
+                            this.trigger_drive_sync(window, cx);
                             true
                         })
                         .unwrap_or(false)
@@ -1228,7 +1155,6 @@ impl NotesApp {
 
     pub(crate) fn confirm_disconnect_google_drive(
         &mut self,
-        remove_local_mirror: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1249,6 +1175,8 @@ impl NotesApp {
 
         let creds_path = settings::drive_credentials_path();
         let mirror_dir = self.settings.google_drive.effective_mirror_dir();
+        let folder_name = self.settings.google_drive.folder_name.clone();
+        let account_email = self.settings.google_drive.account_email.clone();
         let vault_root = self.store.root.clone();
         let synced_folder = self.settings.synced_folder.clone();
         let worker_lock = Arc::clone(&self.drive_sync_worker_lock);
@@ -1274,15 +1202,19 @@ impl NotesApp {
                     let creds_err = creds_path
                         .as_deref()
                         .and_then(|path| notes::drive_auth::delete_credentials(path).err());
-                    let mirror_err = if remove_local_mirror
-                        && let Some(dir) = &mirror_dir
+                    let mirror_err = if let Some(dir) = &mirror_dir
                         && !paths_overlap(dir, &vault_root)
                         && synced_folder
                             .as_deref()
                             .is_none_or(|synced| !paths_overlap(dir, synced))
                         && dir.exists()
                     {
-                        std::fs::remove_dir_all(dir).err()
+                        notes::drive_sync::record_mirror_account(
+                            dir,
+                            &folder_name,
+                            account_email.as_deref(),
+                        )
+                        .err()
                     } else {
                         None
                     };
@@ -1297,7 +1229,7 @@ impl NotesApp {
                     this.fail("Could not delete Drive credentials", err, cx);
                 }
                 if let Some(err) = mirror_err {
-                    this.fail("Could not delete Google Drive local mirror", err, cx);
+                    this.fail("Could not record Google Drive mirror state", err, cx);
                 }
                 this.store.mounts = configured_mounts(&this.settings);
                 this.store.sync_from_disk();

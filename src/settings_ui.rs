@@ -546,38 +546,6 @@ impl NotesApp {
             )
         };
 
-        let mirror_is_default = self.settings.google_drive.mirror_dir.is_none();
-        let mirror_desc = match self.settings.google_drive.effective_mirror_dir() {
-            Some(path) if mirror_is_default => format!("{} (default)", path.display()),
-            Some(path) => path.display().to_string(),
-            None => "Unavailable (APPDATA unavailable)".to_string(),
-        };
-        let mirror_controls = h_flex()
-            .gap_2()
-            .child(
-                Button::new("drive-choose-mirror")
-                    .small()
-                    .outline()
-                    .disabled(drive_connecting || drive_syncing || drive_disconnecting)
-                    .label("Choose folder…")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.choose_drive_mirror_dir(window, cx)
-                    })),
-            )
-            .when(!mirror_is_default, |el| {
-                el.child(
-                    Button::new("drive-reset-mirror")
-                        .small()
-                        .ghost()
-                        .disabled(drive_connecting || drive_syncing || drive_disconnecting)
-                        .label("Reset")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.reset_drive_mirror_dir(window, cx)
-                        })),
-                )
-            })
-            .into_any_element();
-
         let mut drive_rows = vec![
             self.render_setting_row("Connection", drive_conn_desc, drive_conn_ctrl, cx),
         ];
@@ -601,7 +569,7 @@ impl NotesApp {
                             .child(if drive_disconnecting {
                                 "Disconnecting Google Drive…"
                             } else {
-                                "Disconnect Google Drive? Choose whether to keep or delete the local mirror files."
+                                "Disconnect Google Drive? Your notes remain in Google Drive, and the local cache is preserved."
                             }),
                     )
                     .child(
@@ -610,23 +578,13 @@ impl NotesApp {
                             .gap_2()
                             .items_center()
                             .child(
-                                Button::new("drive-disconnect-keep")
-                                    .small()
-                                    .outline()
-                                    .disabled(drive_disconnecting)
-                                    .label("Keep local files")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_disconnect_google_drive(false, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("drive-disconnect-delete")
+                                Button::new("drive-disconnect-confirm")
                                     .small()
                                     .danger()
                                     .disabled(drive_disconnecting)
-                                    .label("Delete local mirror")
+                                    .label("Disconnect")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_disconnect_google_drive(true, window, cx)
+                                        this.confirm_disconnect_google_drive(window, cx)
                                     })),
                             )
                             .child(
@@ -644,12 +602,6 @@ impl NotesApp {
             );
         }
         drive_rows.push(drive_folder_row);
-        drive_rows.push(self.render_setting_row(
-            "Local mirror folder",
-            mirror_desc,
-            mirror_controls,
-            cx,
-        ));
 
         let (updates_desc, updates_ctrl): (String, AnyElement) = match &self.update_state {
             UpdateState::Idle => (

@@ -566,7 +566,7 @@ impl Store {
 
     /// Write new content for a note to disk and update the index.
     pub fn save(&mut self, path: &Path, content: &str) -> io::Result<()> {
-        let _lock = self.lock_writes()?;
+        let _lock = self.lock_writes_for(path)?;
         self.check_containment(path, true)?;
         let i = self.index_of(path);
         let raw = encode_content(content, i.is_some_and(|i| self.notes[i].crlf));
@@ -738,8 +738,31 @@ impl Store {
         self.write_checked(i, path, revision, raw)
     }
 
+    #[cfg(test)]
     fn lock_writes(&self) -> io::Result<fs::File> {
         lock_vault_writes(&self.root)
+    }
+
+    fn lock_writes_for(&self, path: &Path) -> io::Result<fs::File> {
+        lock_vault_writes(self.root_for(path)?)
+    }
+
+    fn lock_writes_for_two(
+        &self,
+        first: &Path,
+        second: &Path,
+    ) -> io::Result<(fs::File, Option<fs::File>)> {
+        let root_a = self.root_for(first)?;
+        let root_b = self.root_for(second)?;
+        if root_a == root_b {
+            return Ok((lock_vault_writes(root_a)?, None));
+        }
+        let (lo, hi) = if root_a <= root_b {
+            (root_a, root_b)
+        } else {
+            (root_b, root_a)
+        };
+        Ok((lock_vault_writes(lo)?, Some(lock_vault_writes(hi)?)))
     }
 
     fn write_checked(
@@ -749,7 +772,7 @@ impl Store {
         revision: &[u8],
         raw: Vec<u8>,
     ) -> io::Result<()> {
-        let _lock = self.lock_writes()?;
+        let _lock = self.lock_writes_for(path)?;
         let destination = self.check_containment(path, false).map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 self.notes.remove(i);
@@ -825,12 +848,12 @@ impl Store {
     /// Move a note into the hidden `.trash` folder under the root, so a
     /// delete can be undone by moving the file back.
     pub fn delete(&mut self, path: &Path) -> io::Result<()> {
-        let _lock = self.lock_writes()?;
+        let _lock = self.lock_writes_for(path)?;
         self.trash_note(path)
     }
 
     pub fn delete_checked(&mut self, path: &Path, expected_hash: &str) -> io::Result<()> {
-        let _lock = self.lock_writes()?;
+        let _lock = self.lock_writes_for(path)?;
         let i = self.refresh_checked_hash(path, Some(expected_hash))?;
         let revision = Arc::clone(&self.notes[i].revision);
         self.check_revision(i, &revision)?;
@@ -859,8 +882,8 @@ impl Store {
     /// Move a note into `folder` (relative to the root, empty for the root).
     /// A name clash gets a number appended; nothing is overwritten.
     pub fn move_note(&mut self, path: &Path, folder: &str) -> io::Result<PathBuf> {
-        let _lock = self.lock_writes()?;
         let dir = self.virtual_path(folder)?;
+        let _locks = self.lock_writes_for_two(path, &dir)?;
         self.check_containment(&dir, true)?;
         if path.parent() == Some(dir.as_path()) {
             return Ok(path.to_path_buf());

@@ -195,7 +195,6 @@ pub struct GoogleDriveSettings {
     pub folder_name: String,
     pub folder_id: Option<String>,
     pub account_email: Option<String>,
-    pub mirror_dir: Option<PathBuf>,
 }
 
 impl Default for GoogleDriveSettings {
@@ -205,19 +204,14 @@ impl Default for GoogleDriveSettings {
             folder_name: DEFAULT_DRIVE_FOLDER_NAME.to_string(),
             folder_id: None,
             account_email: None,
-            mirror_dir: None,
         }
     }
 }
 
 impl GoogleDriveSettings {
-    /// Returns the configured mirror folder or falls back to `<config_dir>/drive-sync/<folder_name>`.
+    /// Returns the internal cache directory for Google Drive sync: `<config_dir>/drive-sync/<folder_name>`.
     pub fn effective_mirror_dir(&self) -> Option<PathBuf> {
-        self.mirror_dir
-            .as_ref()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .cloned()
-            .or_else(|| default_drive_mirror_dir(&self.folder_name))
+        default_drive_mirror_dir(&self.folder_name)
     }
 }
 
@@ -263,11 +257,6 @@ impl Settings {
             self.general.notes_dir = None;
         }
         self.google_drive.folder_name = sanitize_drive_folder_name(&self.google_drive.folder_name);
-        if let Some(dir) = &self.google_drive.mirror_dir
-            && dir.as_os_str().is_empty()
-        {
-            self.google_drive.mirror_dir = None;
-        }
         self.google_drive.folder_id = clean_optional_string(self.google_drive.folder_id.take());
         self.google_drive.account_email =
             clean_optional_string(self.google_drive.account_email.take());
@@ -621,7 +610,6 @@ mod tests {
         assert_eq!(defaults.folder_name, DEFAULT_DRIVE_FOLDER_NAME);
         assert_eq!(defaults.folder_id, None);
         assert_eq!(defaults.account_email, None);
-        assert_eq!(defaults.mirror_dir, None);
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -654,7 +642,6 @@ mod tests {
             Some("user@example.com")
         );
         assert_eq!(partial.google_drive.folder_id, None);
-        assert_eq!(partial.google_drive.mirror_dir, None);
     }
 
     #[test]
@@ -664,7 +651,6 @@ mod tests {
         settings.google_drive.folder_name = "  Work Notes  ".into();
         settings.google_drive.folder_id = Some("  abc123  ".into());
         settings.google_drive.account_email = Some("  me@example.com ".into());
-        settings.google_drive.mirror_dir = Some(PathBuf::from(r"D:\DriveMirror"));
         settings.sanitize();
 
         assert_eq!(settings.google_drive.folder_name, "Work Notes");
@@ -673,22 +659,16 @@ mod tests {
             settings.google_drive.account_email.as_deref(),
             Some("me@example.com")
         );
-        assert_eq!(
-            settings.google_drive.effective_mirror_dir(),
-            Some(PathBuf::from(r"D:\DriveMirror"))
-        );
 
         for bad_name in ["", "   ", "a/b", r"a\b"] {
             settings.google_drive.folder_name = bad_name.into();
             settings.google_drive.folder_id = Some("   ".into());
             settings.google_drive.account_email = Some(String::new());
-            settings.google_drive.mirror_dir = Some(PathBuf::new());
             settings.sanitize();
 
             assert_eq!(settings.google_drive.folder_name, DEFAULT_DRIVE_FOLDER_NAME);
             assert_eq!(settings.google_drive.folder_id, None);
             assert_eq!(settings.google_drive.account_email, None);
-            assert_eq!(settings.google_drive.mirror_dir, None);
         }
 
         if let Some(cfg) = config_path() {
