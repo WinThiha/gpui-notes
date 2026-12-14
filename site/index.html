@@ -1,0 +1,521 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        document.querySelector('meta[name="color-scheme"]').content =
+          localStorage.getItem('color-scheme') ?? 'light dark';
+      } catch {}
+    </script>
+    <title>gpui-notes (Beta) — Instant search across your plain-text notes</title>
+    <meta
+      name="description"
+      content="Fast plain-text note taker for Windows (Public Beta) built with Rust and GPUI. Search any text across every saved .md and .txt note instantly, check off simple Markdown task lists, and connect AI tools via local MCP."
+    />
+    <link rel="canonical" href="https://notes.winthiha.com/" />
+    <link rel="icon" type="image/png" href="assets/icon.png" />
+    <meta property="og:title" content="gpui-notes (Beta) — Instant search across your plain-text notes" />
+    <meta
+      property="og:description"
+      content="Find any text in any saved note in milliseconds, manage simple Markdown task lists, and connect Claude, Cursor, or Codex with local MCP."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://notes.winthiha.com/" />
+    <meta property="og:image" content="https://notes.winthiha.com/assets/icon.png" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="index.html">
+          <img src="assets/icon.png" alt="" width="28" height="28" />
+          <span>gpui-notes</span>
+        </a>
+
+        <nav class="site-nav" aria-label="Primary">
+          <a href="#search">Instant Search</a>
+          <a href="#tasks">Task Lists</a>
+          <a href="#mcp">AI &amp; MCP</a>
+          <a href="#more">More</a>
+          <a href="#install">Install</a>
+        </nav>
+
+        <div class="header-actions">
+          <button type="button" class="theme-toggle" data-theme-toggle>
+            <span class="icon-to-dark">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+              </svg>
+              <span class="sr-only">Switch to dark theme</span>
+            </span>
+            <span class="icon-to-light">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              </svg>
+              <span class="sr-only">Switch to light theme</span>
+            </span>
+          </button>
+
+          <a
+            class="btn btn-ghost"
+            href="https://github.com/WinThiha/gpui-notes"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GitHub
+          </a>
+          <a
+            class="btn btn-primary"
+            href="https://github.com/WinThiha/gpui-notes/releases/latest"
+          >
+            Download Beta
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="hero">
+        <div class="container">
+          <div class="hero-copy">
+            <div class="pill">
+              <span class="pill-dot" aria-hidden="true"></span>
+              <span>Public Beta &middot; Windows 10 &amp; 11 &middot; Rust + GPUI</span>
+            </div>
+
+            <h1>Find any line in any note, instantly.</h1>
+
+            <p class="hero-sub">
+              Press <kbd>Ctrl+P</kbd> to search any word across every <code>.md</code> and
+              <code>.txt</code> file saved in your notes folder. Keep simple Markdown task lists
+              right alongside your writing, and connect your notes to AI tools over local MCP.
+            </p>
+
+            <div class="hero-cta">
+              <a
+                id="download-setup"
+                class="btn btn-primary btn-lg"
+                href="https://github.com/WinThiha/gpui-notes/releases/latest"
+              >
+                Download Beta (Notes-Setup.exe)
+              </a>
+              <a
+                id="download-portable"
+                class="btn btn-secondary btn-lg"
+                href="https://github.com/WinThiha/gpui-notes/releases/latest"
+              >
+                Portable notes.exe
+              </a>
+            </div>
+
+            <p class="hero-meta">
+              <span id="release-version">Beta Release</span>
+              <span>&middot;</span>
+              <span>No admin rights required</span>
+              <span>&middot;</span>
+              <span>SHA-256 verified auto-updates</span>
+            </p>
+          </div>
+
+          <div class="mockup-wrap">
+            <figure class="screenshot-frame">
+              <img
+                src="assets/app-screenshot.png"
+                width="2072"
+                height="1186"
+                fetchpriority="high"
+                alt="gpui-notes desktop interface showing folders, tags, note list, and a line-numbered Markdown editor with task checkboxes"
+              />
+            </figure>
+            <p class="screenshot-caption">
+              Native Rust + GPUI interface on Windows: folders, tags, instant filtering, and a line-numbered plain-text editor.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- PILLAR 1: INSTANT FULL-TEXT SEARCH -->
+      <section id="search" class="section">
+        <div class="container">
+          <div class="split">
+            <div>
+              <div class="pillar-number">01 &middot; Instant Search</div>
+              <h2 class="pillar-title">Search any text in any file—without leaving the keyboard.</h2>
+              <p class="pillar-lead">
+                Forget hunting through nested folders or remembering what you titled a file three
+                months ago. One shortcut searches every saved <code>.md</code> and
+                <code>.txt</code> file in your vault in real time.
+              </p>
+              <ul class="pillar-points">
+                <li>
+                  <span><strong>One box for titles and body text:</strong> press <kbd>Ctrl+P</kbd> (or <kbd>Ctrl+Shift+F</kbd>) and type any fragment you remember.</span>
+                </li>
+                <li>
+                  <span><strong>Exact matching lines shown first:</strong> full-text hits rank with their surrounding line so you recognize the right note immediately.</span>
+                </li>
+                <li>
+                  <span><strong>Jumps straight to the match:</strong> pick a result and the editor opens directly at the matching line—ready to copy or edit.</span>
+                </li>
+              </ul>
+            </div>
+
+            <div class="search-demo-card" aria-label="Interactive full-text search demo">
+              <label class="search-demo-bar">
+                <kbd>Ctrl+P</kbd>
+                <span class="sr-only">Search across sample notes</span>
+                <input
+                  id="search-demo-input"
+                  class="search-demo-input"
+                  type="search"
+                  value="read-only"
+                  placeholder="Type any word to search sample notes…"
+                  autocomplete="off"
+                />
+              </label>
+              <div class="search-chips" aria-label="Example search queries">
+                <span>Try:</span>
+                <button type="button" class="search-chip" data-try-query="read-only">read-only</button>
+                <button type="button" class="search-chip" data-try-query="headphones">headphones</button>
+                <button type="button" class="search-chip" data-try-query="SHA-256">SHA-256</button>
+                <button type="button" class="search-chip" data-try-query="Private/">Private/</button>
+              </div>
+              <ul id="search-demo-results" class="search-demo-results">
+                <li class="hit-top">
+                  <div class="hit-head">
+                    <span>MCP Setup</span>
+                    <span class="hit-file">AI\MCP Setup.md : line 6</span>
+                  </div>
+                  <p class="hit-line">
+                    - [ ] Use --<mark class="match-mark">read-only</mark> when you only want agents to search notes
+                  </p>
+                </li>
+                <li>
+                  <div class="hit-head">
+                    <span>Claude Code Config</span>
+                    <span class="hit-file">Work\claude-notes.md : line 12</span>
+                  </div>
+                  <p class="hit-line">
+                    notes-mcp.exe --root "D:\My Notes" --<mark class="match-mark">read-only</mark> --print-config
+                  </p>
+                </li>
+                <li>
+                  <div class="hit-head">
+                    <span>CLI Cheatsheet</span>
+                    <span class="hit-file">Reference\commands.txt : line 19</span>
+                  </div>
+                  <p class="hit-line">
+                    Pass -McpReadOnly to install.ps1 for <mark class="match-mark">read-only</mark> agent access
+                  </p>
+                </li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PILLAR 2: SIMPLE TASK LIST -->
+      <section id="tasks" class="section">
+        <div class="container">
+          <div class="split">
+            <div class="task-sync-card">
+              <div class="task-sync-pane">
+                <div class="task-sync-label">
+                  <span>Markdown Preview (<kbd>Ctrl+Shift+V</kbd>)</span>
+                  <span>Click to toggle</span>
+                </div>
+                <ul class="preview-tasks" style="margin: 0;">
+                  <li>
+                    <label>
+                      <input type="checkbox" data-task-demo data-task-label="Ship notes.winthiha.com on Cloudflare Pages" checked />
+                      <span>Ship notes.winthiha.com on Cloudflare Pages</span>
+                    </label>
+                  </li>
+                  <li>
+                    <label>
+                      <input type="checkbox" data-task-demo data-task-label="Test Ctrl+P search across 500+ notes" />
+                      <span>Test Ctrl+P search across 500+ notes</span>
+                    </label>
+                  </li>
+                  <li>
+                    <label>
+                      <input type="checkbox" data-task-demo data-task-label="Tag next beta release and verify SHA256SUMS.txt" />
+                      <span>Tag next beta release and verify SHA256SUMS.txt</span>
+                    </label>
+                  </li>
+                </ul>
+              </div>
+              <div class="task-sync-pane">
+                <div class="task-sync-label">
+                  <span>Saved plain-text file (<code>Today.md</code>)</span>
+                  <span>Autosaved</span>
+                </div>
+                <pre id="task-demo-raw" class="editor-raw" style="font-size: 0.82rem;"># Today
+
+- [x] Ship notes.winthiha.com on Cloudflare Pages
+- [ ] Test Ctrl+P search across 500+ notes
+- [ ] Tag next beta release and verify SHA256SUMS.txt</pre>
+              </div>
+            </div>
+
+            <div>
+              <div class="pillar-number">02 &middot; Simple Task Lists</div>
+              <h2 class="pillar-title">Lightweight task lists that stay plain Markdown.</h2>
+              <p class="pillar-lead">
+                No bloated kanban boards, due-date nags, or locked-in task databases. Write
+                <code>- [ ]</code> checkboxes in any note and check them off with a single click.
+              </p>
+              <ul class="pillar-points">
+                <li>
+                  <span><strong>Click-to-toggle in preview:</strong> hit <kbd>Ctrl+Shift+V</kbd> and click any checkbox—the underlying <code>.md</code> file updates and autosaves immediately.</span>
+                </li>
+                <li>
+                  <span><strong>Tasks live with their context:</strong> keep meeting notes, links, snippets, and action items in the same file.</span>
+                </li>
+                <li>
+                  <span><strong>Searchable anywhere:</strong> find every unfinished <code>- [ ]</code> item across your folder with <kbd>Ctrl+P</kbd>.</span>
+                </li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PILLAR 3: AI / MCP -->
+      <section id="mcp" class="section">
+        <div class="container">
+          <div class="split">
+            <div>
+              <div class="pillar-number">03 &middot; AI Agent / MCP</div>
+              <h2 class="pillar-title">Give your AI tools direct, local access to your notes.</h2>
+              <p class="pillar-lead">
+                <code>notes-mcp.exe</code> ships right next to <code>notes.exe</code> as a local
+                stdio Model Context Protocol server—so coding agents can search, reference, or
+                update your notes without uploading your vault to a third-party cloud.
+              </p>
+
+              <div class="client-pills" aria-label="Supported MCP clients">
+                <span class="client-pill">Claude Desktop</span>
+                <span class="client-pill">Claude Code</span>
+                <span class="client-pill">Cursor</span>
+                <span class="client-pill">Antigravity</span>
+                <span class="client-pill">Codex</span>
+                <span class="client-pill">OpenCode</span>
+              </div>
+
+              <div class="callout">
+                <strong>Private by default:</strong> MCP automatically excludes everything inside
+                <code>Private/</code> and any note tagged <code>#private</code>. External edits
+                reload live in the GUI—with safe conflict prompts if you have unsaved typing.
+              </div>
+            </div>
+
+            <div class="code-card">
+              <div class="code-card-head">
+                <span>PowerShell — Register notes-mcp.exe</span>
+                <span>stdio · optional --read-only</span>
+              </div>
+              <div class="copyable">
+                <span class="copy">
+                  <button
+                    type="button"
+                    class="copy-button"
+                    command="--copy"
+                    commandfor="mcp-snippet"
+                    aria-label="Copy MCP PowerShell setup commands"
+                  >
+                    <svg class="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+                      <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+                    </svg>
+                    <svg class="icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="20 6 9 17 4 12" />
+                    </svg>
+                  </button>
+                  <span class="tip" role="status"></span>
+                </span>
+                <pre tabindex="0"><code id="mcp-snippet">$notesMcp = Join-Path $env:LOCALAPPDATA 'Programs\Notes\notes-mcp.exe'
+
+# See detected or configured AI clients
+&amp; $notesMcp --list-clients
+
+# Register in all detected clients (add --read-only to prevent writes)
+&amp; $notesMcp --install detected</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- COMPACT ESSENTIALS -->
+      <section id="more" class="section">
+        <div class="container">
+          <div class="section-head">
+            <div class="section-eyebrow">Built for daily speed</div>
+            <h2>Plain files, native Rust, zero bloat.</h2>
+          </div>
+
+          <div class="feature-grid">
+            <article class="card">
+              <h3>Ordinary <code>.md</code> &amp; <code>.txt</code> files</h3>
+              <p>
+                Stored locally in <code>Documents\Notes</code> (or any folder you pass on the CLI).
+                Readable in any editor, with safe delete to a hidden <code>.trash</code> folder.
+              </p>
+            </article>
+
+            <article class="card">
+              <h3>VS Code-style editor &amp; Zen mode</h3>
+              <p>
+                Multi-cursor (<kbd>Ctrl+D</kbd>), line move/copy/delete, find &amp; replace, soft
+                wrap, custom 2-key shortcuts (<kbd>Ctrl+,</kbd>), and Zen mode (<kbd>Ctrl+K</kbd> <kbd>Z</kbd>).
+              </p>
+            </article>
+
+            <article class="card">
+              <h3>Folders, <code>#tags</code> &amp; drag-and-drop</h3>
+              <p>
+                Write <code>#tag</code> anywhere for sidebar filtering, drag notes between folders,
+                or drop existing files straight from Explorer.
+              </p>
+            </article>
+
+            <article class="card">
+              <h3>System tray &amp; global hotkey</h3>
+              <p>
+                Keep Notes resident in the tray, start minimized with Windows, and summon it from
+                anywhere with <kbd>Ctrl+Alt+N</kbd>.
+              </p>
+            </article>
+
+            <article class="card">
+              <h3>Live reload &amp; conflict safety</h3>
+              <p>
+                External edits reload automatically. If a file changes on disk while you have
+                unsaved typing, autosave pauses so you can reload, overwrite, or save a copy.
+              </p>
+            </article>
+
+            <article class="card">
+              <h3>Fast native binary</h3>
+              <p>
+                Compiled with Rust and GPUI—no Electron runtime, instant startup, and built-in
+                SHA-256 verified updates.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="install" class="section">
+        <div class="container">
+          <div class="split">
+            <div>
+              <div class="section-eyebrow">Install (Public Beta)</div>
+              <h2>Up and running in seconds.</h2>
+              <p style="color: var(--ink-secondary); margin: 12px 0 20px;">
+                Run <strong>Notes-Setup.exe</strong> for the Windows installer (with optional
+                Start menu shortcut, <kbd>Ctrl+Alt+N</kbd> hotkey, startup launch, and MCP
+                registration), or script it with PowerShell:
+              </p>
+
+              <div class="code-card">
+                <div class="code-card-head">
+                  <span>PowerShell — install.ps1</span>
+                  <span>Windows 10 / 11</span>
+                </div>
+                <div class="copyable">
+                  <span class="copy">
+                    <button
+                      type="button"
+                      class="copy-button"
+                      command="--copy"
+                      commandfor="install-snippet"
+                      aria-label="Copy PowerShell install command"
+                    >
+                      <svg class="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+                        <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+                      </svg>
+                      <svg class="icon-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="20 6 9 17 4 12" />
+                      </svg>
+                    </button>
+                    <span class="tip" role="status"></span>
+                  </span>
+                  <pre tabindex="0"><code id="install-snippet"># Install with hotkey, startup launch, and MCP auto-registration
+.\install.ps1 -Hotkey 'Ctrl+Alt+N' -Startup -McpClients detected</code></pre>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="section-eyebrow">Keyboard Shortcuts</div>
+              <h3 style="margin-block-end: 14px;">Built for keyboard flow</h3>
+              <table class="shortcut-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Keys</th>
+                    <th scope="col">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><kbd>Ctrl+P</kbd></td>
+                    <td>Find any note by title or text</td>
+                  </tr>
+                  <tr>
+                    <td><kbd>Ctrl+Shift+V</kbd></td>
+                    <td>Toggle Markdown preview &amp; clickable tasks</td>
+                  </tr>
+                  <tr>
+                    <td><kbd>Ctrl+N</kbd> / <kbd>Ctrl+Shift+N</kbd></td>
+                    <td>New note / new folder</td>
+                  </tr>
+                  <tr>
+                    <td><kbd>Ctrl+O</kbd></td>
+                    <td>Import <code>.md</code> / <code>.txt</code> files</td>
+                  </tr>
+                  <tr>
+                    <td><kbd>Ctrl+K</kbd> <kbd>Z</kbd></td>
+                    <td>Zen mode (text only)</td>
+                  </tr>
+                  <tr>
+                    <td><kbd>Ctrl+D</kbd></td>
+                    <td>Select word &amp; add next match</td>
+                  </tr>
+                  <tr>
+                    <td><kbd>Ctrl+,</kbd></td>
+                    <td>Settings &amp; custom shortcuts</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div>
+          <strong>gpui-notes</strong> (Beta) &mdash; Plain-text notes for Windows, built with Rust &amp; GPUI.
+        </div>
+        <div class="footer-links">
+          <a href="https://github.com/WinThiha/gpui-notes" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/WinThiha/gpui-notes/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+          <a href="privacy.html">Privacy Policy</a>
+          <a href="terms.html">Terms of Service</a>
+          <a href="mailto:winstonwinn2000@gmail.com">Contact</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="main.js" defer></script>
+  </body>
+</html>
