@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        document.querySelector('meta[name="color-scheme"]').content =
+          localStorage.getItem('color-scheme') ?? 'light dark';
+      } catch {}
+    </script>
+    <title>Terms of Service — gpui-notes</title>
+    <meta
+      name="description"
+      content="Terms of Service for gpui-notes and notes.winthiha.com."
+    />
+    <link rel="canonical" href="https://notes.winthiha.com/terms" />
+    <link rel="icon" type="image/png" href="assets/icon.png" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="index.html">
+          <img src="assets/icon.png" alt="" width="28" height="28" />
+          <span>gpui-notes</span>
+        </a>
+
+        <div class="header-actions">
+          <button type="button" class="theme-toggle" data-theme-toggle>
+            <span class="icon-to-dark">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+              </svg>
+              <span class="sr-only">Switch to dark theme</span>
+            </span>
+            <span class="icon-to-light">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              </svg>
+              <span class="sr-only">Switch to light theme</span>
+            </span>
+          </button>
+          <a class="btn btn-secondary" href="index.html">Back to home</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="main" class="prose-wrap">
+      <div class="container">
+        <article class="prose">
+          <h1>Terms of Service</h1>
+          <p class="prose-meta">Effective date: December 14, 2026 &middot; Applies to gpui-notes &amp; notes.winthiha.com</p>
+
+          <p>
+            By downloading or using <strong>gpui-notes</strong> (including <code>notes.exe</code>,
+            <code>Notes-Setup.exe</code>, <code>notes-mcp.exe</code>, and the optional Google Drive
+            OAuth broker) or visiting <strong>notes.winthiha.com</strong>, you agree to these terms.
+          </p>
+
+          <h2>1. Your Content</h2>
+          <p>
+            You retain full ownership and responsibility for all notes, files, and content you
+            create, edit, or sync with gpui-notes. Because notes are stored locally on your device
+            (and optionally in your own cloud storage), you are responsible for maintaining backups
+            of important data.
+          </p>
+
+          <h2>2. Optional Third-Party Services</h2>
+          <p>
+            Connecting Google Drive, syncing through OneDrive/Dropbox/iCloud, or integrating
+            <code>notes-mcp.exe</code> with third-party AI tools is optional. Your use of those
+            services is governed by their respective terms of service and privacy policies. We may
+            rate-limit or discontinue the hosted OAuth broker if required for abuse prevention or
+            service maintenance; BYOK (<code>credentials.json</code>) remains available for
+            self-managed access.
+          </p>
+
+          <h2>3. Acceptable Use</h2>
+          <p>
+            You agree not to abuse, reverse-proxy, or attempt to disrupt the hosted OAuth broker
+            or this website, and to comply with applicable laws when using the software.
+          </p>
+
+          <h2>4. Disclaimer &amp; Limitation of Liability</h2>
+          <p>
+            gpui-notes is open-source software provided <strong>"AS IS"</strong>, without warranty
+            of any kind, express or implied, including merchantability, fitness for a particular
+            purpose, or non-infringement. To the maximum extent permitted by law, the authors and
+            maintainers are not liable for any data loss, indirect, incidental, or consequential
+            damages arising from use of the software or related services.
+          </p>
+
+          <h2>5. Privacy &amp; Contact</h2>
+          <p>
+            See our <a href="privacy.html">Privacy Policy</a> for details on how gpui-notes handles
+            local data and optional Google Drive sync. Questions about these terms can be sent to
+            <a href="mailto:winstonwinn2000@gmail.com">winstonwinn2000@gmail.com</a>.
+          </p>
+        </article>
+      </div>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div><strong>gpui-notes</strong> &mdash; Plain-text notes for Windows.</div>
+        <div class="footer-links">
+          <a href="index.html">Home</a>
+          <a href="privacy.html">Privacy Policy</a>
+          <a href="terms.html">Terms of Service</a>
+          <a href="mailto:winstonwinn2000@gmail.com">Contact</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="main.js" defer></script>
+  </body>
+</html>

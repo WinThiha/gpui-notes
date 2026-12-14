@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        document.querySelector('meta[name="color-scheme"]').content =
+          localStorage.getItem('color-scheme') ?? 'light dark';
+      } catch {}
+    </script>
+    <title>Privacy Policy — gpui-notes</title>
+    <meta
+      name="description"
+      content="Privacy Policy for gpui-notes, a local-first plain-text note taker for Windows with optional Google Drive sync."
+    />
+    <link rel="canonical" href="https://notes.winthiha.com/privacy" />
+    <link rel="icon" type="image/png" href="assets/icon.png" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="index.html">
+          <img src="assets/icon.png" alt="" width="28" height="28" />
+          <span>gpui-notes</span>
+        </a>
+
+        <div class="header-actions">
+          <button type="button" class="theme-toggle" data-theme-toggle>
+            <span class="icon-to-dark">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+              </svg>
+              <span class="sr-only">Switch to dark theme</span>
+            </span>
+            <span class="icon-to-light">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              </svg>
+              <span class="sr-only">Switch to light theme</span>
+            </span>
+          </button>
+          <a class="btn btn-secondary" href="index.html">Back to home</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="main" class="prose-wrap">
+      <div class="container">
+        <article class="prose">
+          <h1>Privacy Policy</h1>
+          <p class="prose-meta">Effective date: December 14, 2026 &middot; Applies to gpui-notes &amp; notes.winthiha.com</p>
+
+          <p>
+            <strong>gpui-notes</strong> is a local-first desktop note-taking application for Windows.
+            Your notes belong to you and are stored as ordinary <code>.md</code> and <code>.txt</code>
+            files on your own computer. We do not collect analytics, usage telemetry, crash reports,
+            or personal data on our servers.
+          </p>
+
+          <h2>1. Local Data &amp; Zero Telemetry</h2>
+          <ul>
+            <li><strong>Notes:</strong> Stored locally in your chosen folder (by default, <code>Documents\Notes</code>).</li>
+            <li><strong>Settings:</strong> Stored locally in <code>%APPDATA%\Notes\settings.json</code>.</li>
+            <li><strong>No tracking:</strong> Neither the desktop application nor this website uses advertising trackers, third-party analytics, or behavioral profiling.</li>
+          </ul>
+
+          <h2>2. Optional Google Drive Sync</h2>
+          <p>
+            Google Drive sync is completely optional and disabled unless you explicitly connect your
+            Google account under <strong>Settings &rarr; Storage &rarr; Google Drive</strong>.
+          </p>
+          <ul>
+            <li>
+              <strong>Scopes requested:</strong>
+              <ul>
+                <li><code>https://www.googleapis.com/auth/drive.file</code> — grants access <em>only</em> to the dedicated folder and note files created or opened by gpui-notes. The app cannot see, read, or modify any other files in your Google Drive.</li>
+                <li><code>https://www.googleapis.com/auth/userinfo.email</code> — used solely to display which Google account is connected inside the app's Settings screen.</li>
+              </ul>
+            </li>
+            <li>
+              <strong>Stateless OAuth broker:</strong> Official release builds use a stateless
+              Cloudflare Worker solely to complete Google OAuth PKCE token exchange and token refresh
+              without embedding a client secret in the desktop binary. The broker does not log,
+              store, or inspect your OAuth tokens, email address, or note contents. You may also
+              bypass the broker completely by importing your own Google Cloud <code>credentials.json</code> (BYOK).
+            </li>
+            <li>
+              <strong>Direct sync &amp; local encryption:</strong> All note syncing occurs directly
+              between your Windows device and Google Drive APIs. Your OAuth credentials and tokens
+              are encrypted locally on your machine in <code>%APPDATA%\Notes\drive-credentials.dat</code>
+              and synced files are mirrored locally (by default in <code>%APPDATA%\Notes\drive-sync\gpui-notes</code>).
+            </li>
+            <li>
+              <strong>Disconnecting &amp; revoking access:</strong> You can disconnect Google Drive
+              at any time inside <strong>Settings &rarr; Storage &rarr; Google Drive</strong> (which
+              removes local tokens), and revoke access directly from your
+              <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener noreferrer">Google Account Third-Party Connections</a> page.
+            </li>
+          </ul>
+
+          <h2>3. Google API Services User Data Policy</h2>
+          <p>
+            gpui-notes's use and transfer to any other app of information received from Google APIs
+            will adhere to the
+            <a
+              href="https://developers.google.com/terms/api-services-user-data-policy"
+              target="_blank"
+              rel="noopener noreferrer"
+            >Google API Services User Data Policy</a>,
+            including the Limited Use requirements. We do not sell, rent, share, or use Google user
+            data for advertising, profiling, or training AI/ML models.
+          </p>
+
+          <h2>4. Local AI / MCP Server (<code>notes-mcp.exe</code>)</h2>
+          <p>
+            If you choose to register <code>notes-mcp.exe</code> with a local AI client (such as
+            Claude Desktop, Cursor, or Codex), it runs locally over standard input/output on your
+            device. Notes inside <code>Private/</code> and notes tagged <code>#private</code> are
+            excluded from MCP access. Any data sent to an external AI provider is governed by that
+            client's own configuration and privacy policy.
+          </p>
+
+          <h2>5. Automatic Update Checks</h2>
+          <p>
+            When enabled in <strong>Settings &rarr; General</strong>, gpui-notes checks the public
+            GitHub Releases API (<code>api.github.com</code>) for newer versions and verifies
+            downloads against published SHA-256 checksums. You can disable startup update checks at
+            any time in Settings.
+          </p>
+
+          <h2>6. Changes &amp; Contact</h2>
+          <p>
+            We may update this Privacy Policy if app functionality changes; the effective date at
+            the top of this page reflects the latest revision. For privacy questions or data
+            requests, contact
+            <a href="mailto:winstonwinn2000@gmail.com">winstonwinn2000@gmail.com</a>
+            or open an issue on
+            <a href="https://github.com/WinThiha/gpui-notes/issues" target="_blank" rel="noopener noreferrer">GitHub</a>.
+          </p>
+        </article>
+      </div>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div><strong>gpui-notes</strong> &mdash; Plain-text notes for Windows.</div>
+        <div class="footer-links">
+          <a href="index.html">Home</a>
+          <a href="privacy.html">Privacy Policy</a>
+          <a href="terms.html">Terms of Service</a>
+          <a href="mailto:winstonwinn2000@gmail.com">Contact</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="main.js" defer></script>
+  </body>
+</html>
