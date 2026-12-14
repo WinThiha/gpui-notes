@@ -109,6 +109,10 @@ code, kbd, pre {
   font-family: var(--font-mono);
 }
 
+:not(pre) > code {
+  overflow-wrap: anywhere;
+}
+
 kbd {
   display: inline-flex;
   align-items: center;
@@ -637,9 +641,10 @@ kbd {
 
 .hit-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 2px 8px;
   font-size: 0.86rem;
   font-weight: 700;
   color: var(--ink);
@@ -651,6 +656,7 @@ kbd {
   font-size: 0.72rem;
   font-weight: 500;
   color: var(--ink-muted);
+  overflow-wrap: anywhere;
 }
 
 .hit-line {
@@ -658,6 +664,7 @@ kbd {
   font-size: 0.78rem;
   color: var(--ink-secondary);
   margin: 0;
+  overflow-wrap: anywhere;
 }
 
 /* Synced task list demo */
@@ -686,8 +693,10 @@ kbd {
   color: var(--ink-muted);
   margin-block-end: 10px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 4px 10px;
 }
 
 .app-mode-switch {
@@ -1037,6 +1046,10 @@ kbd {
   align-items: start;
 }
 
+.split > * {
+  min-width: 0;
+}
+
 .client-pills {
   display: flex;
   flex-wrap: wrap;
@@ -1077,9 +1090,10 @@ kbd {
 
 .code-card-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 4px 12px;
   padding: 10px 14px;
   background: var(--bg-subtle);
   border-bottom: 1px solid var(--border);
@@ -1157,8 +1171,8 @@ kbd {
 
 .copy .tip {
   position: absolute;
-  inset-block-end: calc(100% + 6px);
-  inset-inline-end: 0;
+  inset-block-start: 50%;
+  inset-inline-end: calc(100% + 8px);
   padding: 3px 8px;
   border-radius: 6px;
   font-size: 0.74rem;
@@ -1168,19 +1182,21 @@ kbd {
   white-space: nowrap;
   pointer-events: none;
   opacity: 0;
-  transform: translateY(3px);
+  transform: translate(3px, -50%);
   transition: opacity 0.15s ease, transform 0.15s ease;
 }
 
 .copy-button[data-copied] + .tip,
 .copy-button[data-failed] + .tip {
   opacity: 1;
-  transform: translateY(0);
+  transform: translate(0, -50%);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .copy .tip {
-    transform: none;
+  .copy .tip,
+  .copy-button[data-copied] + .tip,
+  .copy-button[data-failed] + .tip {
+    transform: translateY(-50%);
   }
 }
 
@@ -1304,15 +1320,7 @@ kbd {
   }
 
   .split {
-    grid-template-columns: 1fr;
-  }
-
-  .app-body {
-    grid-template-columns: 180px 1fr;
-  }
-
-  .app-sidebar {
-    display: none;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -1322,37 +1330,71 @@ kbd {
   }
 
   .hero {
-    padding: 44px 0 40px;
+    padding: 40px 0 36px;
+  }
+
+  .section {
+    padding: 48px 0;
+  }
+
+  .card {
+    padding: 18px;
   }
 
   .feature-grid,
   .sync-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
-  .app-titlebar {
-    flex-wrap: wrap;
+  .copyable {
+    padding: 12px;
   }
 
-  .app-search-bar {
-    order: 3;
-    flex-basis: 100%;
-    max-width: none;
-    min-width: 0;
+  .copyable pre {
+    font-size: 0.78rem;
   }
 
-  .app-body {
-    grid-template-columns: 1fr;
+  .task-sync-pane {
+    padding: 14px 16px;
   }
 
-  .app-list {
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-    flex-direction: row;
-    overflow-x: auto;
+  .shortcut-table {
+    font-size: 0.85rem;
   }
 
-  .note-item {
-    min-width: 190px;
+  .shortcut-table th,
+  .shortcut-table td {
+    padding: 9px 6px;
+    vertical-align: top;
+  }
+
+  .shortcut-table td:first-child {
+    width: 44%;
+  }
+
+  .footer-inner {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 14px;
+  }
+
+  .footer-links {
+    gap: 12px 16px;
+  }
+}
+
+@media (max-width: 480px) {
+  .header-actions .btn-ghost {
+    display: none;
+  }
+
+  .header-actions .btn-primary {
+    padding: 0 12px;
+    font-size: 0.85rem;
+  }
+
+  .hero-cta .btn-lg {
+    width: 100%;
+    max-width: 320px;
   }
 }
