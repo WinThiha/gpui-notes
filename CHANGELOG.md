@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.11.0](https://github.com/WinThiha/gpui-notes/compare/v0.10.0...v0.11.0) (2026-12-14)
+
+
+### Features
+
+* **site:** add gpui-notes landing, privacy, and terms pages ([#29](https://github.com/WinThiha/gpui-notes/issues/29)) ([47e979f](https://github.com/WinThiha/gpui-notes/commit/47e979fc089b826b147ecec738dd4b5ecaa87dea))
+
+
+### Bug Fixes
+
+* **site:** prevent mobile grid overflow and tighten responsive layout ([#31](https://github.com/WinThiha/gpui-notes/issues/31)) ([40e8454](https://github.com/WinThiha/gpui-notes/commit/40e8454b17860be847cad28ec358bd75cc451104))
+
 ## [0.10.0](https://github.com/WinThiha/gpui-notes/compare/v0.9.1...v0.10.0) (2026-12-08)
 
 
